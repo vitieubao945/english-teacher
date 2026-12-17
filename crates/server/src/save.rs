@@ -26,20 +26,13 @@ pub struct Ops {
 #[derive(Debug, Deserialize)]
 struct NewLesson {
     title: String,
-    #[serde(default)]
-    corrections: Vec<Correction>,
+    text: String,
     translation: String,
     #[serde(default)]
     notes: String,
     questions: Vec<NewQuestion>,
     #[serde(default)]
     vocab: Vec<VocabResult>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Correction {
-    wrong: String,
-    right: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -198,12 +191,10 @@ async fn run(db: &Store, chat: &Chat, mut ops: Ops) -> Result<Applied> {
         if l.questions.is_empty() {
             bail!("`lesson.questions` is empty");
         }
-        let mut original = chat.source_text.clone();
-        for c in l.corrections.iter().filter(|c| !c.wrong.is_empty()) {
-            original = original.replacen(&c.wrong, &c.right, 1);
-        }
+        let (text, translation) = (tidy(&l.text), tidy(&l.translation));
+        check_text(&chat.source_text, &text, &translation)?;
         let id = db
-            .insert_lesson(&l.title, &original, &l.translation, &l.notes)
+            .insert_lesson(&l.title, &text, &translation, &l.notes)
             .await?;
         let rows: Vec<String> = (1..)
             .zip(&l.questions)
@@ -385,6 +376,51 @@ async fn run(db: &Store, chat: &Chat, mut ops: Ops) -> Result<Applied> {
     Ok(out)
 }
 
+/// Single spaces, no spaces around lines, and exactly one blank line between paragraphs.
+fn tidy(text: &str) -> String {
+    let mut out = String::new();
+    let mut gap = "";
+    for line in text.lines() {
+        let words: Vec<_> = line.split_whitespace().collect();
+        if words.is_empty() {
+            gap = if out.is_empty() { "" } else { "\n\n" };
+            continue;
+        }
+        out.push_str(gap);
+        out.push_str(&words.join(" "));
+        gap = "\n";
+    }
+    out
+}
+
+/// Claude rewrites the text to correct it, so check that nothing was dropped, added or merged.
+fn check_text(source: &str, text: &str, translation: &str) -> Result<()> {
+    let words = |s: &str| s.split_whitespace().count();
+    let (sent, got) = (words(source), words(text));
+    if sent.abs_diff(got) > 2 + sent / 10 {
+        bail!(
+            "`lesson.text` has {got} words but the learner's text has {sent}: \
+             send the whole text, corrected but not shortened or rewritten"
+        );
+    }
+    let paragraphs = |s: &str| tidy(s).split("\n\n").count();
+    let (sent, got) = (paragraphs(source), paragraphs(text));
+    if got < sent {
+        bail!(
+            "`lesson.text` has {got} paragraphs but the learner's text has {sent}: \
+             keep every paragraph, with \\n\\n between them"
+        );
+    }
+    let translated = paragraphs(translation);
+    if translated != got {
+        bail!(
+            "`lesson.translation` has {translated} paragraphs but `lesson.text` has {got}: \
+             use the same paragraphs, with \\n\\n between them"
+        );
+    }
+    Ok(())
+}
+
 /// Keeps the old note when there is no new one.
 fn set_note(note: &str) -> String {
     match note {
@@ -447,7 +483,7 @@ async fn update_weak(db: &Store, id: i64, set: &str) -> Result<()> {
 mod tests {
     use super::*;
 
-    const LESSON: &str = r#"{"lesson":{"title":"Cats","corrections":[{"wrong":"Cat are","right":"Cats are"}],
+    const LESSON: &str = r#"{"lesson":{"title":"Cats","text":"Cats are nice.",
         "translation":"Mèo.","questions":[{"question":"Q?","model_answer":"A."}],
         "vocab":[{"word":"cat","meaning":"mèo"},{"word":"care","meaning":"chăm","result":"wrong"}]}}"#;
 
@@ -484,6 +520,33 @@ mod tests {
         assert_eq!(visible("a < b"), ("a < b", false));
         assert_eq!(block("x <save>```json\n{}\n```</save>"), Some("{}"));
         assert_eq!(block("nothing here"), None);
+    }
+
+    #[test]
+    fn tidies_spaces_but_keeps_paragraphs() {
+        assert_eq!(
+            tidy("\n  My  cat \r\n\r\n \n\nIt is\u{a0}nice. \n- Yes.\n\n"),
+            "My cat\n\nIt is nice.\n- Yes."
+        );
+        assert_eq!(tidy(" \n"), "");
+    }
+
+    #[test]
+    fn rejects_a_text_that_lost_something() {
+        let source = "my cat are nice.\n\n\nit sleep all day.";
+        let good = "My cat is nice.\n\nIt sleeps all day.";
+        let vi = "Mèo của tôi dễ thương.\n\nNó ngủ cả ngày.";
+        check_text(source, good, vi).unwrap();
+        // A single line break in the source may become a new paragraph.
+        check_text(&source.replace("\n\n\n", "\n"), good, vi).unwrap();
+        for (text, translation) in [
+            ("My cat is nice. It sleeps all day.", "Mèo."),
+            ("My cat.\n\nSleeps.", vi),
+            (good, "Mèo của tôi dễ thương. Nó ngủ cả ngày."),
+        ] {
+            let e = check_text(source, text, translation).unwrap_err();
+            assert!(is_block_error(&e), "Claude is asked to send it again");
+        }
     }
 
     #[tokio::test]
@@ -604,7 +667,7 @@ mod tests {
                 None,
                 None,
                 "It's; new",
-                "Cat are",
+                "Cat are nice.",
                 "s",
                 "Hi",
             )
@@ -622,7 +685,7 @@ mod tests {
             .await
             .unwrap();
         let lesson = tx.lesson(chat.row.lesson_id.unwrap()).await.unwrap();
-        assert_eq!(lesson.original, "Cats are");
+        assert_eq!(lesson.original, "Cats are nice.");
         assert_eq!(lesson.questions[0].note, "it's");
         assert_eq!((lesson.vocab.len(), lesson.weak_items.len()), (2, 1));
         // A failed statement must not block the database: the rollback still works.
