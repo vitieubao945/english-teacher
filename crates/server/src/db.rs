@@ -1,14 +1,33 @@
-//! All learning data, in one local SQLite file.
+//! All learning data: one SQLite file on this machine, or a Turso database shared by several
+//! machines. Each trip to Turso takes about 0.1 s, so related statements are sent together.
 
+use std::ops::Deref;
 use std::path::Path;
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use chrono::{Days, Local, NaiveDate};
 use english_core::*;
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use libsql::params::IntoParams;
+use libsql::{Builder, Connection, Database, Row, TransactionBehavior, Value, params};
 
 /// Days after the lesson for each review round.
 pub const REVIEW_DAYS: [u64; 3] = [1, 3, 7];
+
+/// Give up when Turso does not answer.
+const WAIT: Duration = Duration::from_secs(15);
+
+/// Parents before children, so a copy never breaks a reference.
+const TABLES: [&str; 7] = [
+    "lessons",
+    "reviews",
+    "questions",
+    "vocab",
+    "weak_items",
+    "chats",
+    "messages",
+];
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS lessons (
@@ -94,6 +113,17 @@ fn now() -> String {
     Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
+/// Text as an SQL literal, for statements that are sent together.
+pub fn lit(text: &str) -> String {
+    format!("'{}'", text.replace('\0', "").replace('\'', "''"))
+}
+
+/// A number as an SQL literal.
+pub fn num(n: Option<i64>) -> String {
+    n.map_or("NULL".into(), |n| n.to_string())
+}
+
+#[derive(Clone)]
 pub struct Chat {
     pub row: ChatRow,
     pub review_n: Option<i64>,
@@ -104,34 +134,165 @@ pub struct Chat {
 }
 
 pub struct Db {
-    pub conn: Connection,
+    store: Store,
+    cloud: bool,
+}
+
+/// Queries, inside or outside a transaction.
+pub struct Store {
+    source: Source,
+}
+
+enum Source {
+    Transaction(Connection),
+    Shared(Box<Shared>),
+}
+
+struct Shared {
+    database: Database,
+    cloud: bool,
+    open: Mutex<Open>,
+}
+
+struct Open {
+    conn: Connection,
+    since: (Instant, SystemTime),
+}
+
+/// A transaction: dropped without `commit`, it changes nothing.
+pub struct Tx {
+    store: Store,
+    tx: libsql::Transaction,
+}
+
+impl Deref for Db {
+    type Target = Store;
+    fn deref(&self) -> &Store {
+        &self.store
+    }
+}
+
+impl Deref for Tx {
+    type Target = Store;
+    fn deref(&self) -> &Store {
+        &self.store
+    }
+}
+
+impl Tx {
+    pub async fn commit(self) -> Result<()> {
+        limit(self.tx.commit()).await
+    }
+
+    pub async fn rollback(self) -> Result<()> {
+        limit(self.tx.rollback()).await
+    }
+}
+
+async fn limit<T>(work: impl Future<Output = libsql::Result<T>>) -> Result<T> {
+    match tokio::time::timeout(WAIT, work).await {
+        Ok(result) => Ok(result?),
+        Err(_) => {
+            Err(libsql::Error::ConnectionFailed("the database does not answer".into()).into())
+        }
+    }
+}
+
+fn connect(database: &Database) -> Result<Open> {
+    let conn = database.connect()?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    Ok(Open {
+        conn,
+        since: (Instant::now(), SystemTime::now()),
+    })
+}
+
+impl Open {
+    /// `Instant` stops while the machine sleeps, `SystemTime` does not. After a sleep the
+    /// network connection is dead, but using it would only fail after a long wait.
+    fn slept(&self) -> bool {
+        let wall = self.since.1.elapsed().unwrap_or_default();
+        wall.saturating_sub(self.since.0.elapsed()) > Duration::from_secs(5)
+    }
 }
 
 impl Db {
-    pub fn open(path: &Path) -> Result<Self> {
-        let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        Self::init(conn)
+    pub async fn open_local(path: &Path) -> Result<Self> {
+        let database = Builder::new_local(path)
+            .build()
+            .await
+            .with_context(|| format!("open {}", path.display()))?;
+        let db = Self::new(database, false)?;
+        db.batch("PRAGMA journal_mode=WAL").await?;
+        db.create_tables().await?;
+        Ok(db)
     }
 
-    fn init(conn: Connection) -> Result<Self> {
-        conn.pragma_update(None, "foreign_keys", true)?;
-        conn.execute_batch(SCHEMA)?;
-        Ok(Self { conn })
+    pub async fn open_cloud(url: &str, token: &str) -> Result<Self> {
+        let database = Builder::new_remote(url.into(), token.into())
+            .build()
+            .await?;
+        let db = Self::new(database, true)?;
+        db.create_tables().await.context(
+            "cannot open the Turso database. Check the network, TURSO_DATABASE_URL and \
+             TURSO_AUTH_TOKEN. A free database that was not used for 10 days is archived: \
+             wake it up with `turso group unarchive <group>`",
+        )?;
+        Ok(db)
+    }
+
+    fn new(database: Database, cloud: bool) -> Result<Self> {
+        let open = Mutex::new(connect(&database)?);
+        let source = Source::Shared(Box::new(Shared {
+            database,
+            cloud,
+            open,
+        }));
+        Ok(Self {
+            store: Store { source },
+            cloud,
+        })
+    }
+
+    async fn create_tables(&self) -> Result<()> {
+        let ready = self
+            .batch("SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'")
+            .await?;
+        if ready[0].is_empty() {
+            self.write(SCHEMA).await?;
+        }
+        Ok(())
     }
 
     #[cfg(test)]
-    pub fn memory() -> Self {
-        Self::init(Connection::open_in_memory().unwrap()).unwrap()
+    pub async fn temp() -> Self {
+        let file = std::env::temp_dir().join(format!("english-{}.db", uuid::Uuid::new_v4()));
+        Self::open_local(&file).await.unwrap()
+    }
+
+    pub async fn begin(&self) -> Result<Tx> {
+        let conn = self.conn(true)?;
+        let tx = limit(conn.transaction_with_behavior(TransactionBehavior::Immediate)).await?;
+        let source = Source::Transaction((*tx).clone());
+        Ok(Tx {
+            store: Store { source },
+            tx,
+        })
     }
 
     /// One backup a day, keeping the last 14.
-    pub fn backup(&self, dir: &Path) -> Result<()> {
+    pub async fn backup(&self, dir: &Path) -> Result<()> {
         std::fs::create_dir_all(dir)?;
         let file = dir.join(format!("english-{}.db", today()));
         if !file.exists() {
-            self.conn
-                .execute("VACUUM INTO ?1", [file.to_string_lossy()])?;
+            let part = dir.join(format!("unfinished-{}.tmp", std::process::id()));
+            let _ = std::fs::remove_file(&part);
+            let copy = Self::open_local(&part).await?;
+            self.copy_to(&copy).await?;
+            // Leaves one complete file, with nothing in a separate -wal file.
+            copy.batch("PRAGMA journal_mode=DELETE").await?;
+            drop(copy);
+            std::fs::rename(&part, &file)?;
         }
         let mut files: Vec<_> = std::fs::read_dir(dir)?
             .filter_map(|e| Some(e.ok()?.path()))
@@ -147,303 +308,373 @@ impl Db {
         Ok(())
     }
 
-    // ----- Lessons -------------------------------------------------------
-
-    fn reviews(&self, lesson_id: i64) -> Result<Vec<Review>> {
-        let mut st = self
-            .conn
-            .prepare_cached("SELECT n, due, status FROM reviews WHERE lesson_id=?1 ORDER BY n")?;
-        let rows = st.query_map([lesson_id], |r| {
-            Ok(Review {
-                n: r.get(0)?,
-                due: r.get(1)?,
-                status: r.get(2)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    pub fn lesson_rows(&self) -> Result<Vec<LessonRow>> {
-        let mut st = self
-            .conn
-            .prepare_cached("SELECT id FROM lessons ORDER BY id DESC")?;
-        let ids: Vec<i64> = st
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        ids.into_iter().map(|id| self.lesson_row(id)).collect()
-    }
-
-    pub fn lesson_row(&self, id: i64) -> Result<LessonRow> {
-        let mut row = self
-            .conn
-            .query_row(
-                "SELECT title, date_learned, notes,
-                    (SELECT count(*) FROM questions WHERE lesson_id=?1 AND status='retype_needed')
-                  + (SELECT count(*) FROM vocab WHERE lesson_id=?1 AND status='weak')
-                  + (SELECT count(*) FROM weak_items WHERE lesson_id=?1 AND status='open')
-                 FROM lessons WHERE id=?1",
-                [id],
-                |r| {
-                    Ok(LessonRow {
-                        id,
-                        title: r.get(0)?,
-                        date_learned: r.get(1)?,
-                        notes: r.get(2)?,
-                        weak: r.get(3)?,
-                        reviews: vec![],
-                        due: None,
-                    })
-                },
+    /// Copies everything into an empty database. Returns the number of rows.
+    pub async fn copy_to(&self, target: &Db) -> Result<usize> {
+        let tables = self
+            .batch(&TABLES.map(|t| format!("SELECT * FROM {t}")).join(";"))
+            .await?;
+        let tx = target.begin().await?;
+        let used = tx
+            .batch(
+                &TABLES
+                    .map(|t| format!("SELECT 1 FROM {t} LIMIT 1"))
+                    .join(";"),
             )
-            .optional()?
-            .with_context(|| format!("there is no lesson {id}"))?;
-        row.reviews = self.reviews(id)?;
-        let today = today().to_string();
-        row.due = row
-            .reviews
-            .iter()
-            .find(|r| r.status != "done" && r.due <= today)
-            .cloned();
-        Ok(row)
+            .await?;
+        if used.iter().any(|rows| !rows.is_empty()) {
+            bail!("the target database already has data, refusing to overwrite it");
+        }
+        let mut total = 0;
+        for (table, rows) in TABLES.into_iter().zip(&tables) {
+            let Some(first) = rows.first() else { continue };
+            let width = first.column_count();
+            let columns: Vec<&str> = (0..width).filter_map(|i| first.column_name(i)).collect();
+            let mut values = vec![];
+            for row in rows {
+                for i in 0..width {
+                    values.push(row.get_value(i)?);
+                }
+            }
+            tx.insert_many(table, &columns.join(", "), columns.len(), values)
+                .await?;
+            total += rows.len();
+        }
+        tx.commit().await?;
+        Ok(total)
     }
 
-    pub fn lesson(&self, id: i64) -> Result<LessonDetail> {
-        let row = self.lesson_row(id)?;
-        let (original, translation) = self.conn.query_row(
-            "SELECT original, translation FROM lessons WHERE id=?1",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let questions = self
-            .conn
-            .prepare_cached(
-                "SELECT no, question, model_answer, status, times_wrong, last_asked, note
-                 FROM questions WHERE lesson_id=?1 ORDER BY no",
-            )?
-            .query_map([id], |r| {
-                Ok(Question {
-                    no: r.get(0)?,
-                    question: r.get(1)?,
-                    model_answer: r.get(2)?,
-                    status: r.get(3)?,
-                    times_wrong: r.get(4)?,
-                    last_asked: r.get(5)?,
-                    note: r.get(6)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(LessonDetail {
-            row,
-            original,
-            translation,
-            questions,
-            vocab: self.vocab_where("lesson_id=?1 ORDER BY id", [id])?,
-            weak_items: self.weak_where("lesson_id=?1 ORDER BY id", [id])?,
-        })
-    }
-
-    pub fn delete_lesson(&self, id: i64) -> Result<()> {
-        self.conn.execute("DELETE FROM lessons WHERE id=?1", [id])?;
-        Ok(())
-    }
-
-    /// Marks a review round. Returns a short description.
-    pub fn mark_review(&self, lesson_id: i64, n: i64, status: &str) -> Result<String> {
-        self.conn.execute(
-            "UPDATE reviews SET status=?3 WHERE lesson_id=?1 AND n=?2",
-            params![lesson_id, n, status],
-        )?;
-        Ok(match status {
-            "done" => format!("Lesson {lesson_id}: round {n} done"),
-            _ => format!("Lesson {lesson_id}: round {n} in progress, it will come back"),
-        })
-    }
-
-    pub fn overview(&self) -> Result<Overview> {
-        let lessons = self.lesson_rows()?;
+    pub async fn overview(&self) -> Result<Overview> {
+        let sql = format!(
+            "{}; SELECT id, kind, lesson_id, title, updated_at FROM chats
+             ORDER BY updated_at DESC, id DESC LIMIT 100",
+            lessons_sql(None)
+        );
+        let r = self.batch(&sql).await?;
+        let lessons = read_lessons(&r[0], &r[1])?;
         let mut due: Vec<(&str, i64)> = lessons
             .iter()
             .filter_map(|l| Some((l.due.as_ref()?.due.as_str(), l.id)))
             .collect();
         due.sort();
         let due = due.into_iter().map(|(_, id)| id).collect();
-        let chats = self
-            .conn
-            .prepare_cached(
-                "SELECT id, kind, lesson_id, title, updated_at FROM chats
-                 ORDER BY updated_at DESC, id DESC LIMIT 100",
-            )?
-            .query_map([], chat_row)?
-            .collect::<rusqlite::Result<_>>()?;
         Ok(Overview {
             today: today().to_string(),
             lessons,
             due,
-            chats,
+            chats: read(&r[2], chat_row)?,
+            cloud: self.cloud,
+        })
+    }
+}
+
+impl Store {
+    // ----- Helpers -------------------------------------------------------
+
+    /// A connection. `own`: not used by anyone else (Turso keeps users apart by itself).
+    fn conn(&self, own: bool) -> Result<Connection> {
+        match &self.source {
+            Source::Transaction(conn) => Ok(conn.clone()),
+            Source::Shared(s) if own && !s.cloud => Ok(connect(&s.database)?.conn),
+            Source::Shared(s) => {
+                let mut open = s.open.lock().unwrap();
+                if open.slept() {
+                    *open = connect(&s.database)?;
+                }
+                Ok(open.conn.clone())
+            }
+        }
+    }
+
+    async fn send<T>(&self, work: impl Future<Output = libsql::Result<T>>) -> Result<T> {
+        let result = limit(work).await;
+        // The next request starts with a fresh network connection.
+        if result.is_err()
+            && let Source::Shared(s) = &self.source
+        {
+            *s.open.lock().unwrap() = connect(&s.database)?;
+        }
+        result
+    }
+
+    /// Runs statements separated by `;` in one trip. Returns the rows of each statement.
+    pub async fn batch(&self, sql: &str) -> Result<Vec<Vec<Row>>> {
+        self.batch_on(self.conn(false)?, sql).await
+    }
+
+    async fn batch_on(&self, conn: Connection, sql: &str) -> Result<Vec<Vec<Row>>> {
+        let mut results = self.send(conn.execute_batch(sql)).await?;
+        let mut out = vec![];
+        while let Some(rows) = results.next_stmt_row() {
+            let mut list = vec![];
+            if let Some(mut rows) = rows {
+                while let Some(row) = rows.next().await? {
+                    list.push(row);
+                }
+            }
+            out.push(list);
+        }
+        Ok(out)
+    }
+
+    /// Like `batch`, but all or nothing.
+    pub async fn write(&self, sql: &str) -> Result<Vec<Vec<Row>>> {
+        if matches!(self.source, Source::Transaction(_)) {
+            return self.batch(sql).await;
+        }
+        let sql = format!(
+            "BEGIN IMMEDIATE; {}; COMMIT",
+            sql.trim_end_matches([';', '\n'])
+        );
+        // If it fails, closing this connection rolls everything back.
+        let mut results = self.batch_on(self.conn(true)?, &sql).await?;
+        results.remove(0);
+        Ok(results)
+    }
+
+    /// Runs one statement. Returns the number of changed rows.
+    pub async fn run(&self, sql: &str, params: impl IntoParams) -> Result<u64> {
+        let conn = self.conn(false)?;
+        self.send(conn.execute(sql, params)).await
+    }
+
+    /// Inserts many rows with few statements.
+    pub async fn insert_many(
+        &self,
+        table: &str,
+        columns: &str,
+        width: usize,
+        values: Vec<Value>,
+    ) -> Result<()> {
+        for chunk in values.chunks(width * 100) {
+            let row = format!("({})", vec!["?"; width].join(","));
+            let rows = vec![row; chunk.len() / width].join(",");
+            self.run(
+                &format!("INSERT INTO {table} ({columns}) VALUES {rows}"),
+                chunk.to_vec(),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    // ----- Lessons -------------------------------------------------------
+
+    pub async fn lesson_row(&self, id: i64) -> Result<LessonRow> {
+        let r = self.batch(&lessons_sql(Some(id))).await?;
+        one_lesson(id, &r)
+    }
+
+    pub async fn lesson(&self, id: i64) -> Result<LessonDetail> {
+        read_lesson(id, &self.batch(&lesson_sql(id)).await?)
+    }
+
+    pub async fn delete_lesson(&self, id: i64) -> Result<()> {
+        // Children are deleted by hand: foreign keys are not enforced everywhere.
+        self.write(&format!(
+            "DELETE FROM reviews WHERE lesson_id={id};
+             DELETE FROM questions WHERE lesson_id={id};
+             DELETE FROM vocab WHERE lesson_id={id};
+             DELETE FROM weak_items WHERE lesson_id={id};
+             UPDATE chats SET lesson_id=NULL WHERE lesson_id={id};
+             DELETE FROM lessons WHERE id={id}"
+        ))
+        .await?;
+        Ok(())
+    }
+
+    /// Marks a review round. Returns a short description.
+    pub async fn mark_review(&self, lesson_id: i64, n: i64, status: &str) -> Result<String> {
+        self.run(
+            "UPDATE reviews SET status=?3 WHERE lesson_id=?1 AND n=?2",
+            params![lesson_id, n, status],
+        )
+        .await?;
+        Ok(match status {
+            "done" => format!("Lesson {lesson_id}: round {n} done"),
+            _ => format!("Lesson {lesson_id}: round {n} in progress, it will come back"),
         })
     }
 
-    // ----- Vocabulary and weak points --------------------------------------
-
-    fn vocab_where(&self, cond: &str, p: impl rusqlite::Params) -> Result<Vec<Vocab>> {
-        let sql = format!(
-            "SELECT id, word, meaning, lesson_id, status, times_wrong, last_asked, note
-             FROM vocab WHERE {cond}"
-        );
-        let mut st = self.conn.prepare_cached(&sql)?;
-        let rows = st.query_map(p, |r| {
-            Ok(Vocab {
-                id: r.get(0)?,
-                word: r.get(1)?,
-                meaning: r.get(2)?,
-                lesson_id: r.get(3)?,
-                status: r.get(4)?,
-                times_wrong: r.get(5)?,
-                last_asked: r.get(6)?,
-                note: r.get(7)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    /// Adds a lesson with its review schedule. Returns the lesson number.
+    pub async fn insert_lesson(
+        &self,
+        title: &str,
+        original: &str,
+        translation: &str,
+        notes: &str,
+    ) -> Result<i64> {
+        let day = today();
+        let r = self
+            .write(&format!(
+                "INSERT INTO lessons (date_learned, title, original, translation, notes)
+                 VALUES ('{day}',{},{},{},{}) RETURNING id",
+                lit(title),
+                lit(original),
+                lit(translation),
+                lit(notes)
+            ))
+            .await?;
+        let id: i64 = r[0].first().context("the lesson was not added")?.get(0)?;
+        let mut rounds = vec![];
+        for (n, days) in (1..).zip(REVIEW_DAYS) {
+            let due = day
+                .checked_add_days(Days::new(days))
+                .context("review date")?;
+            rounds.push(format!("({id},{n},'{due}')"));
+        }
+        self.write(&format!(
+            "INSERT INTO reviews (lesson_id, n, due) VALUES {}",
+            rounds.join(",")
+        ))
+        .await?;
+        Ok(id)
     }
 
-    pub fn vocab(&self) -> Result<Vec<Vocab>> {
-        self.vocab_where("1 ORDER BY id DESC", [])
-    }
-
-    fn weak_where(&self, cond: &str, p: impl rusqlite::Params) -> Result<Vec<WeakItem>> {
-        let sql = format!(
-            "SELECT id, kind, lesson_id, item, correct_form, status, date_added, times_wrong
-             FROM weak_items WHERE {cond}"
-        );
-        let mut st = self.conn.prepare_cached(&sql)?;
-        let rows = st.query_map(p, |r| {
-            Ok(WeakItem {
-                id: r.get(0)?,
-                kind: r.get(1)?,
-                lesson_id: r.get(2)?,
-                item: r.get(3)?,
-                correct_form: r.get(4)?,
-                status: r.get(5)?,
-                date_added: r.get(6)?,
-                times_wrong: r.get(7)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    pub async fn vocab(&self) -> Result<Vec<Vocab>> {
+        let r = self.batch(&vocab_sql("1 ORDER BY id DESC")).await?;
+        read(&r[0], vocab_row)
     }
 
     // ----- Chats ---------------------------------------------------------
 
-    pub fn create_chat(
+    /// Creates a chat together with its first message.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_chat(
         &self,
         kind: ChatKind,
         lesson_id: Option<i64>,
+        review_n: Option<i64>,
         title: &str,
         source_text: &str,
         session_id: &str,
+        message: &str,
     ) -> Result<Chat> {
-        let review_n = match (kind, lesson_id) {
-            (ChatKind::Review, Some(id)) => self.lesson_row(id)?.due.map(|r| r.n),
-            (ChatKind::Review, None) => bail!("a review needs a lesson"),
-            _ => None,
+        let r = self
+            .write(&format!(
+                "INSERT INTO chats
+                    (kind, lesson_id, review_n, title, source_text, session_id, updated_at)
+                 VALUES ({},{},{},{},{},{},{}) RETURNING {CHAT};
+                 INSERT INTO messages (chat_id, role, text)
+                 VALUES (last_insert_rowid(),'user',{})",
+                lit(kind.as_str()),
+                num(lesson_id),
+                num(review_n),
+                lit(title),
+                lit(source_text),
+                lit(session_id),
+                lit(&now()),
+                lit(message)
+            ))
+            .await?;
+        read_chat(r[0].first().context("the chat was not created")?)
+    }
+
+    pub async fn chat(&self, id: i64) -> Result<Chat> {
+        let r = self
+            .batch(&format!("SELECT {CHAT} FROM chats WHERE id={id}"))
+            .await?;
+        read_chat(r[0].first().with_context(|| no_chat(id))?)
+    }
+
+    /// A chat as the web UI shows it.
+    pub async fn chat_detail(&self, id: i64) -> Result<(Chat, ChatDetail)> {
+        let lesson = format!("(SELECT lesson_id FROM chats WHERE id={id})");
+        let r = self
+            .batch(&format!(
+                "SELECT {CHAT} FROM chats WHERE id={id}; {}; {}",
+                messages_sql(id),
+                lessons_where(&format!("={lesson}"))
+            ))
+            .await?;
+        let chat = read_chat(r[0].first().with_context(|| no_chat(id))?)?;
+        let detail = ChatDetail {
+            chat: chat.row.clone(),
+            review_n: chat.review_n,
+            messages: read(&r[1], message_row)?,
+            lesson: read_lessons(&r[2], &r[3])?.pop(),
         };
-        self.conn.execute(
-            "INSERT INTO chats (kind, lesson_id, review_n, title, source_text, session_id, updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7)",
-            params![kind.as_str(), lesson_id, review_n, title, source_text, session_id, now()],
-        )?;
-        self.chat(self.conn.last_insert_rowid())
+        Ok((chat, detail))
     }
 
-    pub fn chat(&self, id: i64) -> Result<Chat> {
-        self.conn
-            .query_row(
-                "SELECT id, kind, lesson_id, title, updated_at,
-                        review_n, source_text, session_id, started, pending_note
-                 FROM chats WHERE id=?1",
-                [id],
-                |r| {
-                    Ok(Chat {
-                        row: chat_row(r)?,
-                        review_n: r.get(5)?,
-                        source_text: r.get(6)?,
-                        session_id: r.get(7)?,
-                        started: r.get(8)?,
-                        pending_note: r.get(9)?,
-                    })
-                },
-            )
-            .optional()?
-            .with_context(|| format!("there is no chat {id}"))
+    /// Adds a message from the learner and returns its chat. Sending the last unanswered
+    /// message again does not add it twice.
+    pub async fn add_question(&self, id: i64, text: &str) -> Result<Chat> {
+        let text = lit(text);
+        let r = self
+            .write(&format!(
+                "INSERT INTO messages (chat_id, role, text)
+                 SELECT id, 'user', {text} FROM chats WHERE id={id} AND NOT coalesce(
+                    (SELECT role='user' AND text={text} FROM messages
+                     WHERE chat_id={id} ORDER BY id DESC LIMIT 1), 0);
+                 SELECT {CHAT} FROM chats WHERE id={id}"
+            ))
+            .await?;
+        read_chat(r[1].first().with_context(|| no_chat(id))?)
     }
 
-    pub fn set_session(&self, chat_id: i64, session_id: &str, started: bool) -> Result<()> {
-        self.conn.execute(
-            "UPDATE chats SET session_id=?2, started=?3 WHERE id=?1",
-            params![chat_id, session_id, started],
-        )?;
+    /// Gives a chat a session that Claude Code does not know yet.
+    pub async fn new_session(&self, chat_id: i64, session_id: &str) -> Result<()> {
+        self.run(
+            "UPDATE chats SET session_id=?2, started=0 WHERE id=?1",
+            params![chat_id, session_id],
+        )
+        .await?;
         Ok(())
     }
 
-    pub fn set_pending_note(&self, chat_id: i64, note: &str) -> Result<()> {
-        self.conn.execute(
-            "UPDATE chats SET pending_note=?2 WHERE id=?1",
-            params![chat_id, note],
-        )?;
-        Ok(())
-    }
-
-    pub fn delete_chat(&self, id: i64) -> Result<()> {
-        self.conn.execute("DELETE FROM chats WHERE id=?1", [id])?;
-        Ok(())
-    }
-
-    pub fn messages(&self, chat_id: i64) -> Result<Vec<Message>> {
-        let mut st = self.conn.prepare_cached(
-            "SELECT id, role, text, saved, save_error FROM messages WHERE chat_id=?1 ORDER BY id",
-        )?;
-        let rows = st.query_map([chat_id], |r| {
-            Ok(Message {
-                id: r.get(0)?,
-                role: r.get(1)?,
-                text: r.get(2)?,
-                saved: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(),
-                save_error: r.get(4)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    pub fn add_message(
+    /// Stores the reply: the session is usable now, and `note` goes to Claude next time.
+    pub async fn add_reply(
         &self,
         chat_id: i64,
-        role: &str,
+        session_id: &str,
         text: &str,
         saved: &[String],
         save_error: Option<&str>,
+        note: &str,
     ) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO messages (chat_id, role, text, saved, save_error) VALUES (?1,?2,?3,?4,?5)",
-            params![
-                chat_id,
-                role,
-                text,
-                serde_json::to_string(saved)?,
-                save_error
-            ],
-        )?;
-        self.conn.execute(
-            "UPDATE chats SET updated_at=?2 WHERE id=?1",
-            params![chat_id, now()],
-        )?;
+        self.write(&format!(
+            "INSERT INTO messages (chat_id, role, text, saved, save_error)
+             VALUES ({chat_id},'assistant',{},{},{});
+             UPDATE chats SET session_id={}, started=1, pending_note={}, updated_at={}
+             WHERE id={chat_id}",
+            lit(text),
+            lit(&serde_json::to_string(saved)?),
+            save_error.map_or("NULL".into(), lit),
+            lit(session_id),
+            lit(note),
+            lit(&now())
+        ))
+        .await?;
+        Ok(())
+    }
+
+    pub async fn messages(&self, chat_id: i64) -> Result<Vec<Message>> {
+        read(&self.batch(&messages_sql(chat_id)).await?[0], message_row)
+    }
+
+    pub async fn delete_chat(&self, id: i64) -> Result<()> {
+        self.write(&format!(
+            "DELETE FROM messages WHERE chat_id={id}; DELETE FROM chats WHERE id={id}"
+        ))
+        .await?;
         Ok(())
     }
 
     // ----- Data given to Claude -------------------------------------------
 
     /// Everything about one lesson, so Claude never has to look anything up.
-    pub fn lesson_context(&self, id: i64) -> Result<String> {
+    pub async fn lesson_context(&self, id: i64) -> Result<String> {
         use std::fmt::Write;
-        let l = self.lesson(id)?;
+        let sql = format!(
+            "{}; {}; {}",
+            lesson_sql(id),
+            vocab_sql("lesson_id IS NULL AND status='weak' ORDER BY last_asked, id LIMIT 5"),
+            weak_sql("lesson_id IS NULL AND status='open' ORDER BY id")
+        );
+        let r = self.batch(&sql).await?;
+        let l = read_lesson(id, &r)?;
+        let extra = read(&r[6], vocab_row)?;
+        let general = read(&r[7], weak_row)?;
         let mut s = String::new();
         writeln!(s, "## Lesson {id}: {}", l.row.title)?;
         writeln!(
@@ -480,10 +711,6 @@ impl Db {
                 v.word, v.meaning, v.status, v.times_wrong, asked, v.note
             )?;
         }
-        let extra = self.vocab_where(
-            "lesson_id IS NULL AND status='weak' ORDER BY last_asked, id LIMIT 5",
-            [],
-        )?;
         if !extra.is_empty() {
             writeln!(
                 s,
@@ -496,26 +723,26 @@ impl Db {
         writeln!(s, "\n### Open weak points of this lesson")?;
         write_weak(&mut s, l.weak_items.iter().filter(|w| w.status == "open"))?;
         writeln!(s, "\n### General mistakes that keep coming back")?;
-        write_weak(
-            &mut s,
-            self.weak_where("lesson_id IS NULL AND status='open' ORDER BY id", [])?
-                .iter(),
-        )?;
+        write_weak(&mut s, general.iter())?;
         Ok(s)
     }
 
     /// Short overview: past lessons, weak words, weak points.
-    pub fn learner_context(&self) -> Result<String> {
+    pub async fn learner_context(&self) -> Result<String> {
         use std::fmt::Write;
+        let sql = format!(
+            "SELECT id, title, date_learned FROM lessons ORDER BY id DESC; {}; {}",
+            vocab_sql("status='weak' ORDER BY times_wrong DESC, id DESC LIMIT 80"),
+            weak_sql("status='open' ORDER BY times_wrong DESC, id DESC LIMIT 60")
+        );
+        let r = self.batch(&sql).await?;
         let mut s = String::from("### Past lessons\n");
-        for l in self.lesson_rows()? {
-            writeln!(s, "{}. {} ({})", l.id, l.title, l.date_learned)?;
+        for l in &r[0] {
+            let (id, title, date): (i64, String, String) = (l.get(0)?, l.get(1)?, l.get(2)?);
+            writeln!(s, "{id}. {title} ({date})")?;
         }
         writeln!(s, "\n### Weak words (word | meaning | times wrong | note)")?;
-        for v in self.vocab_where(
-            "status='weak' ORDER BY times_wrong DESC, id DESC LIMIT 80",
-            [],
-        )? {
+        for v in read(&r[1], vocab_row)? {
             writeln!(
                 s,
                 "{} | {} | {} | {}",
@@ -523,49 +750,185 @@ impl Db {
             )?;
         }
         writeln!(s, "\n### Open weak points")?;
-        write_weak(
-            &mut s,
-            self.weak_where(
-                "status='open' ORDER BY times_wrong DESC, id DESC LIMIT 60",
-                [],
-            )?
-            .iter(),
-        )?;
+        write_weak(&mut s, read(&r[2], weak_row)?.iter())?;
         Ok(s)
-    }
-
-    /// Adds a lesson with its review schedule. Returns the lesson number.
-    pub fn insert_lesson(
-        &self,
-        title: &str,
-        original: &str,
-        translation: &str,
-        notes: &str,
-    ) -> Result<i64> {
-        let day = today();
-        self.conn.execute(
-            "INSERT INTO lessons (date_learned, title, original, translation, notes)
-             VALUES (?1,?2,?3,?4,?5)",
-            params![day.to_string(), title, original, translation, notes],
-        )?;
-        let id = self.conn.last_insert_rowid();
-        for (i, days) in REVIEW_DAYS.iter().enumerate() {
-            let due = day
-                .checked_add_days(Days::new(*days))
-                .context("review date")?;
-            self.conn.execute(
-                "INSERT INTO reviews (lesson_id, n, due) VALUES (?1,?2,?3)",
-                params![id, i as i64 + 1, due.to_string()],
-            )?;
-        }
-        Ok(id)
     }
 }
 
-fn chat_row(r: &Row) -> rusqlite::Result<ChatRow> {
+// ----- Statements and their rows -------------------------------------------
+
+const CHAT: &str = "id, kind, lesson_id, title, updated_at,
+    review_n, source_text, session_id, started, pending_note";
+
+/// Two statements: the lessons (newest first) and their reviews.
+fn lessons_sql(id: Option<i64>) -> String {
+    lessons_where(&id.map_or("IS NOT NULL".into(), |id| format!("={id}")))
+}
+
+fn lessons_where(id: &str) -> String {
+    format!(
+        "SELECT l.id, title, date_learned, notes,
+            (SELECT count(*) FROM questions WHERE lesson_id=l.id AND status='retype_needed')
+          + (SELECT count(*) FROM vocab WHERE lesson_id=l.id AND status='weak')
+          + (SELECT count(*) FROM weak_items WHERE lesson_id=l.id AND status='open')
+         FROM lessons l WHERE l.id {id} ORDER BY l.id DESC;
+         SELECT lesson_id, n, due, status FROM reviews WHERE lesson_id {id} ORDER BY n"
+    )
+}
+
+/// Six statements, read by `read_lesson`.
+fn lesson_sql(id: i64) -> String {
+    format!(
+        "{}; SELECT original, translation FROM lessons WHERE id={id};
+         SELECT no, question, model_answer, status, times_wrong, last_asked, note
+         FROM questions WHERE lesson_id={id} ORDER BY no; {}; {}",
+        lessons_sql(Some(id)),
+        vocab_sql(&format!("lesson_id={id} ORDER BY id")),
+        weak_sql(&format!("lesson_id={id} ORDER BY id"))
+    )
+}
+
+fn vocab_sql(cond: &str) -> String {
+    format!(
+        "SELECT id, word, meaning, lesson_id, status, times_wrong, last_asked, note
+         FROM vocab WHERE {cond}"
+    )
+}
+
+fn weak_sql(cond: &str) -> String {
+    format!(
+        "SELECT id, kind, lesson_id, item, correct_form, status, date_added, times_wrong
+         FROM weak_items WHERE {cond}"
+    )
+}
+
+fn messages_sql(chat_id: i64) -> String {
+    format!(
+        "SELECT id, role, text, saved, save_error FROM messages WHERE chat_id={chat_id} ORDER BY id"
+    )
+}
+
+fn no_chat(id: i64) -> String {
+    format!("there is no chat {id}")
+}
+
+fn read<T>(rows: &[Row], f: impl Fn(&Row) -> Result<T>) -> Result<Vec<T>> {
+    rows.iter().map(f).collect()
+}
+
+fn read_lessons(lessons: &[Row], reviews: &[Row]) -> Result<Vec<LessonRow>> {
+    let mut lessons = read(lessons, |r| {
+        Ok(LessonRow {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            date_learned: r.get(2)?,
+            notes: r.get(3)?,
+            weak: r.get(4)?,
+            reviews: vec![],
+            due: None,
+        })
+    })?;
+    for r in reviews {
+        let lesson_id: i64 = r.get(0)?;
+        if let Some(l) = lessons.iter_mut().find(|l| l.id == lesson_id) {
+            l.reviews.push(Review {
+                n: r.get(1)?,
+                due: r.get(2)?,
+                status: r.get(3)?,
+            });
+        }
+    }
+    let today = today().to_string();
+    for l in &mut lessons {
+        l.due = l
+            .reviews
+            .iter()
+            .find(|r| r.status != "done" && r.due <= today)
+            .cloned();
+    }
+    Ok(lessons)
+}
+
+fn one_lesson(id: i64, r: &[Vec<Row>]) -> Result<LessonRow> {
+    read_lessons(&r[0], &r[1])?
+        .pop()
+        .with_context(|| format!("there is no lesson {id}"))
+}
+
+fn read_lesson(id: i64, r: &[Vec<Row>]) -> Result<LessonDetail> {
+    let row = one_lesson(id, r)?;
+    let text = r[2].first().context("the lesson text")?;
+    Ok(LessonDetail {
+        row,
+        original: text.get(0)?,
+        translation: text.get(1)?,
+        questions: read(&r[3], |r| {
+            Ok(Question {
+                no: r.get(0)?,
+                question: r.get(1)?,
+                model_answer: r.get(2)?,
+                status: r.get(3)?,
+                times_wrong: r.get(4)?,
+                last_asked: r.get(5)?,
+                note: r.get(6)?,
+            })
+        })?,
+        vocab: read(&r[4], vocab_row)?,
+        weak_items: read(&r[5], weak_row)?,
+    })
+}
+
+fn vocab_row(r: &Row) -> Result<Vocab> {
+    Ok(Vocab {
+        id: r.get(0)?,
+        word: r.get(1)?,
+        meaning: r.get(2)?,
+        lesson_id: r.get(3)?,
+        status: r.get(4)?,
+        times_wrong: r.get(5)?,
+        last_asked: r.get(6)?,
+        note: r.get(7)?,
+    })
+}
+
+fn weak_row(r: &Row) -> Result<WeakItem> {
+    Ok(WeakItem {
+        id: r.get(0)?,
+        kind: r.get(1)?,
+        lesson_id: r.get(2)?,
+        item: r.get(3)?,
+        correct_form: r.get(4)?,
+        status: r.get(5)?,
+        date_added: r.get(6)?,
+        times_wrong: r.get(7)?,
+    })
+}
+
+fn message_row(r: &Row) -> Result<Message> {
+    Ok(Message {
+        id: r.get(0)?,
+        role: r.get(1)?,
+        text: r.get(2)?,
+        saved: serde_json::from_str(&r.get::<String>(3)?).unwrap_or_default(),
+        save_error: r.get(4)?,
+    })
+}
+
+fn read_chat(r: &Row) -> Result<Chat> {
+    Ok(Chat {
+        row: chat_row(r)?,
+        review_n: r.get(5)?,
+        source_text: r.get(6)?,
+        session_id: r.get(7)?,
+        started: r.get::<i64>(8)? != 0,
+        pending_note: r.get(9)?,
+    })
+}
+
+fn chat_row(r: &Row) -> Result<ChatRow> {
     Ok(ChatRow {
         id: r.get(0)?,
-        kind: ChatKind::parse(&r.get::<_, String>(1)?),
+        kind: ChatKind::parse(&r.get::<String>(1)?),
         lesson_id: r.get(2)?,
         title: r.get(3)?,
         updated_at: r.get(4)?,

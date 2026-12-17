@@ -290,6 +290,13 @@ pub fn ChatPage(id: i64) -> impl IntoView {
         on_cleanup(move || keep.with_value(|(source, _)| source.close()));
     }
 
+    Effect::new(move |before: Option<()>| {
+        ctx.focused.track();
+        if before.is_some() {
+            refresh();
+        }
+    });
+
     let busy = Signal::derive(move || live.with(|l| l.phase != Phase::Idle));
     let send = move |()| {
         let body = text.get_untracked();

@@ -141,6 +141,8 @@ pub struct Overview {
     /// Ids of lessons due for review, most overdue first.
     pub due: Vec<i64>,
     pub chats: Vec<ChatRow>,
+    /// The data is shared through Turso (otherwise it is only on this machine).
+    pub cloud: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

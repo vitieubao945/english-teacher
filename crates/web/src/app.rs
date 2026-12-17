@@ -1,7 +1,7 @@
 //! Page frame: sidebar, navigation, shared state and the "Today" page.
 
 use english_core::*;
-use icons::{BookOpen, CalendarCheck, Languages, MessageCircle, Plus, Trash2};
+use icons::{BookOpen, CalendarCheck, Cloud, HardDrive, Languages, MessageCircle, Plus, Trash2};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
@@ -26,6 +26,8 @@ pub struct Ctx {
     pub confirm: RwSignal<Option<Confirm>>,
     /// A chat is being created (locks the buttons against double clicks).
     pub starting: RwSignal<bool>,
+    /// Changes each time the learner comes back to this tab.
+    pub focused: RwSignal<u32>,
 }
 
 impl Ctx {
@@ -90,6 +92,7 @@ pub fn App() -> impl IntoView {
         route: RwSignal::new(Route::current()),
         confirm: RwSignal::new(None),
         starting: RwSignal::new(false),
+        focused: RwSignal::new(0),
     };
     provide_context(ctx);
     window_event_listener_untyped("hashchange", move |_| {
@@ -98,6 +101,13 @@ pub fn App() -> impl IntoView {
         ctx.reload();
     });
     ctx.reload();
+    // Another machine may have changed the data while this tab was in the background.
+    window_event_listener_untyped("visibilitychange", move |_| {
+        if !document().hidden() {
+            ctx.focused.update(|n| *n += 1);
+            ctx.reload();
+        }
+    });
 
     view! {
         <div class="flex h-dvh flex-col md:flex-row">
@@ -195,6 +205,19 @@ fn Sidebar() -> impl IntoView {
                         <ChatLink chat />
                     </For>
                 </ul>
+                <p class="flex items-center gap-2 border-t px-6 py-3 text-xs text-muted-foreground [&_svg]:size-3.5">
+                    {move || {
+                        ctx.overview
+                            .with(|o| o.as_ref().map(|o| o.cloud))
+                            .map(|cloud| {
+                                if cloud {
+                                    view! { <Cloud /> "Data shared through Turso" }.into_any()
+                                } else {
+                                    view! { <HardDrive /> "Data on this machine" }.into_any()
+                                }
+                            })
+                    }}
+                </p>
             </div>
         </aside>
     }

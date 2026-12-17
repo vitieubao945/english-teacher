@@ -38,6 +38,8 @@ pub enum Session<'a> {
 }
 
 pub struct Proc {
+    /// Another machine may move the chat to a new session: then this process is out of date.
+    pub session_id: String,
     _child: Child,
     stdin: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
@@ -62,9 +64,15 @@ impl Proc {
             // Old chats pick up edits to the teaching prompt when they are resumed.
             .args(["--system-prompt-snapshot", "off"])
             .args(["--system-prompt", system_prompt]);
-        match session {
-            Session::New(id) => cmd.args(["--session-id", id]),
-            Session::Resume(id) => cmd.args(["--resume", id]),
+        let session_id = match session {
+            Session::New(id) => {
+                cmd.args(["--session-id", id]);
+                id
+            }
+            Session::Resume(id) => {
+                cmd.args(["--resume", id]);
+                id
+            }
         };
         let mut child = cmd
             .stdin(Stdio::piped())
@@ -75,6 +83,7 @@ impl Proc {
         let stdin = child.stdin.take().context("stdin")?;
         let stdout = child.stdout.take().context("stdout")?;
         Ok(Self {
+            session_id: session_id.to_string(),
             _child: child,
             stdin,
             lines: BufReader::new(stdout).lines(),

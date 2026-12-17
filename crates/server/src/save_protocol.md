@@ -1,6 +1,6 @@
 # Saving learning data
 
-You have no tools and never need to open a file or a Google Sheet. The app saves data from a `<save>` block at the END of your reply. The learner cannot see this block, so never mention it, and put everything they need to read before it. Finish the part for the learner first, then write the block.
+You have no tools and never need to open a file. The app saves data from a `<save>` block at the END of your reply. The learner cannot see this block, so never mention it, and put everything they need to read before it. Finish the part for the learner first, then write the block.
 
 Add the block only when there is something to save; otherwise leave it out completely. Inside is one valid JSON object (not wrapped in ```), with only the keys you need:
 

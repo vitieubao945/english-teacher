@@ -1,11 +1,12 @@
-//! The `<save>{json}</save>` block at the end of a reply: split from the visible text, then stored in SQLite.
+//! The `<save>{json}</save>` block at the end of a reply: split from the visible text, then stored.
 
 use anyhow::{Context, Result, bail};
 use english_core::ChatKind;
-use rusqlite::{OptionalExtension, params};
+use libsql::{Value, params};
 use serde::Deserialize;
+use std::collections::{BTreeMap, HashSet};
 
-use crate::db::{Chat, Db, today};
+use crate::db::{Chat, Db, Store, lit, num, today};
 
 const OPEN: &str = "<save>";
 const CLOSE: &str = "</save>";
@@ -124,24 +125,65 @@ pub fn block(text: &str) -> Option<&str> {
     Some(body.strip_suffix("```").unwrap_or(body).trim())
 }
 
-/// Applies one block. If anything is wrong, nothing is saved and the error goes back to Claude.
-pub fn apply(db: &mut Db, chat_id: i64, json: &str) -> Result<Applied> {
+/// A finished reply, ready to be stored.
+pub struct Turn<'a> {
+    pub chat_id: i64,
+    pub session_id: &'a str,
+    /// The visible part of the reply.
+    pub shown: &'a str,
+}
+
+/// Stores the reply together with the results in its block, all or nothing.
+/// `save_error` is shown to the learner when the block had to be given up.
+pub async fn store(
+    db: &Db,
+    turn: &Turn<'_>,
+    json: Option<&str>,
+    save_error: Option<&str>,
+) -> Result<()> {
+    let Some(json) = json else {
+        return db
+            .add_reply(
+                turn.chat_id,
+                turn.session_id,
+                turn.shown,
+                &[],
+                save_error,
+                "",
+            )
+            .await;
+    };
     let ops: Ops = serde_json::from_str(json).context("invalid JSON")?;
-    let chat = db.chat(chat_id)?;
-    db.conn.execute_batch("BEGIN IMMEDIATE")?;
-    match run(db, &chat, ops) {
-        Ok(done) => {
-            db.conn.execute_batch("COMMIT")?;
-            Ok(done)
-        }
+    let tx = db.begin().await?;
+    let result = async {
+        let chat = tx.chat(turn.chat_id).await?;
+        let done = run(&tx, &chat, ops).await?;
+        tx.add_reply(
+            turn.chat_id,
+            turn.session_id,
+            turn.shown,
+            &done.summary,
+            save_error,
+            &done.note_for_claude,
+        )
+        .await
+    }
+    .await;
+    match result {
+        Ok(()) => tx.commit().await,
         Err(e) => {
-            db.conn.execute_batch("ROLLBACK")?;
+            let _ = tx.rollback().await;
             Err(e)
         }
     }
 }
 
-fn run(db: &Db, chat: &Chat, ops: Ops) -> Result<Applied> {
+/// True if Claude can fix this error by sending a better block (not a database failure).
+pub fn is_block_error(e: &anyhow::Error) -> bool {
+    !e.chain().any(|c| c.is::<libsql::Error>())
+}
+
+async fn run(db: &Store, chat: &Chat, mut ops: Ops) -> Result<Applied> {
     let today = today().to_string();
     let mut out = Applied::default();
     let mut lesson_id = chat.row.lesson_id;
@@ -160,21 +202,29 @@ fn run(db: &Db, chat: &Chat, ops: Ops) -> Result<Applied> {
         for c in l.corrections.iter().filter(|c| !c.wrong.is_empty()) {
             original = original.replacen(&c.wrong, &c.right, 1);
         }
-        let id = db.insert_lesson(&l.title, &original, &l.translation, &l.notes)?;
-        for (i, q) in l.questions.iter().enumerate() {
-            db.conn.execute(
-                "INSERT INTO questions (lesson_id, no, question, model_answer, last_asked, note)
-                 VALUES (?1,?2,?3,?4,?5,?6)",
-                params![id, i as i64 + 1, q.question, q.model_answer, today, q.note],
-            )?;
+        let id = db
+            .insert_lesson(&l.title, &original, &l.translation, &l.notes)
+            .await?;
+        let mut values: Vec<Value> = vec![];
+        for (no, q) in (1i64..).zip(&l.questions) {
+            values.extend([id.into(), no.into()]);
+            values.extend(
+                [&q.question, &q.model_answer, &today, &q.note].map(|s| Value::from(s.clone())),
+            );
         }
-        for v in &l.vocab {
-            add_vocab(db, Some(id), v, &today)?;
-        }
-        db.conn.execute(
+        db.insert_many(
+            "questions",
+            "lesson_id, no, question, model_answer, last_asked, note",
+            6,
+            values,
+        )
+        .await?;
+        add_vocab(db, Some(id), &l.vocab, &today).await?;
+        db.run(
             "UPDATE chats SET lesson_id=?2, title=?3 WHERE id=?1",
             params![chat.row.id, id, format!("Lesson {id}: {}", l.title)],
-        )?;
+        )
+        .await?;
         lesson_id = Some(id);
         out.summary.push(format!(
             "Saved lesson {id}: {} (questions: {}, words: {})",
@@ -186,22 +236,31 @@ fn run(db: &Db, chat: &Chat, ops: Ops) -> Result<Applied> {
     }
 
     let (mut right, mut wrong) = (0, 0);
-    for q in &ops.questions {
+    if !ops.questions.is_empty() {
         let id = lesson_id.context("this chat has no lesson yet, so it has no questions")?;
-        let (status, add) = match q.result {
-            Outcome::Correct => ("ok", 0),
-            Outcome::Wrong => ("retype_needed", 1),
-        };
-        let n = db.conn.execute(
-            "UPDATE questions SET status=?3, times_wrong=times_wrong+?4, last_asked=?5,
-                note=CASE WHEN ?6='' THEN note ELSE ?6 END
-             WHERE lesson_id=?1 AND no=?2",
-            params![id, q.no, status, add, today, q.note],
-        )?;
-        if n == 0 {
-            bail!("lesson {id} has no question {}", q.no);
+        let known = db
+            .batch(&format!("SELECT no FROM questions WHERE lesson_id={id}"))
+            .await?;
+        let known: Vec<i64> = known[0].iter().filter_map(|r| r.get(0).ok()).collect();
+        // One result per question: the last one counts.
+        let results: BTreeMap<i64, _> = ops.questions.iter().map(|q| (q.no, q)).collect();
+        let mut sql = vec![];
+        for (no, q) in results {
+            if !known.contains(&no) {
+                bail!("lesson {id} has no question {no}");
+            }
+            let (status, add) = match q.result {
+                Outcome::Correct => ("ok", 0),
+                Outcome::Wrong => ("retype_needed", 1),
+            };
+            sql.push(format!(
+                "UPDATE questions SET status='{status}', times_wrong=times_wrong+{add},
+                    last_asked='{today}'{} WHERE lesson_id={id} AND no={no}",
+                set_note(&q.note)
+            ));
+            if add == 0 { right += 1 } else { wrong += 1 }
         }
-        if add == 0 { right += 1 } else { wrong += 1 }
+        db.write(&sql.join(";")).await?;
     }
     if right + wrong > 0 {
         out.summary.push(match (right, wrong) {
@@ -212,42 +271,48 @@ fn run(db: &Db, chat: &Chat, ops: Ops) -> Result<Applied> {
     }
 
     let (mut right, mut wrong) = (0, 0);
-    for v in &ops.vocab {
-        let outcome = v.result.unwrap_or(Outcome::Wrong);
-        let (status, add) = match outcome {
-            Outcome::Correct => ("ok", 0),
-            Outcome::Wrong => ("weak", 1),
-        };
+    if !ops.vocab.is_empty() {
         // Prefer the word from the current lesson, then the newest one elsewhere.
-        let found: Option<i64> = db
-            .conn
-            .query_row(
-                "SELECT id FROM vocab WHERE lower(word)=lower(?1)
-                 ORDER BY (lesson_id IS ?2) DESC, id DESC LIMIT 1",
-                params![v.word.trim(), lesson_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        match found {
-            Some(id) => {
-                db.conn.execute(
-                    "UPDATE vocab SET status=?2, times_wrong=times_wrong+?3, last_asked=?4,
-                        note=CASE WHEN ?5='' THEN note ELSE ?5 END
-                     WHERE id=?1",
-                    params![id, status, add, today, v.note],
-                )?;
+        let mut seen = HashSet::new();
+        ops.vocab
+            .retain(|v| seen.insert(v.word.trim().to_lowercase()));
+        let find: Vec<_> = ops
+            .vocab
+            .iter()
+            .map(|v| {
+                format!(
+                    "SELECT id FROM vocab WHERE lower(word)=lower({})
+                     ORDER BY (lesson_id IS {}) DESC, id DESC LIMIT 1",
+                    lit(v.word.trim()),
+                    num(lesson_id)
+                )
+            })
+            .collect();
+        let found = db.batch(&find.join(";")).await?;
+        let (mut sql, mut unknown) = (vec![], vec![]);
+        for (mut v, found) in ops.vocab.into_iter().zip(found) {
+            let outcome = v.result.unwrap_or(Outcome::Wrong);
+            let (status, add) = match outcome {
+                Outcome::Correct => ("ok", 0),
+                Outcome::Wrong => ("weak", 1),
+            };
+            if let Some(row) = found.first() {
+                sql.push(format!(
+                    "UPDATE vocab SET status='{status}', times_wrong=times_wrong+{add},
+                        last_asked='{today}'{} WHERE id={}",
+                    set_note(&v.note),
+                    row.get::<i64>(0)?
+                ));
+            } else {
+                v.result = Some(outcome);
+                unknown.push(v);
             }
-            None => {
-                let v = VocabResult {
-                    word: v.word.clone(),
-                    meaning: v.meaning.clone(),
-                    result: Some(outcome),
-                    note: v.note.clone(),
-                };
-                add_vocab(db, lesson_id, &v, &today)?;
-            }
+            if add == 0 { right += 1 } else { wrong += 1 }
         }
-        if add == 0 { right += 1 } else { wrong += 1 }
+        if !sql.is_empty() {
+            db.write(&sql.join(";")).await?;
+        }
+        add_vocab(db, lesson_id, &unknown, &today).await?;
     }
     if right > 0 {
         out.summary.push(format!("Words: {right} remembered"));
@@ -256,18 +321,29 @@ fn run(db: &Db, chat: &Chat, ops: Ops) -> Result<Applied> {
         out.summary.push(format!("Words: {wrong} to ask again"));
     }
 
-    let mut added = vec![];
+    let mut sql = vec![];
     for w in &ops.weak_add {
         if !["grammar", "vocab", "answer"].contains(&w.kind.as_str()) {
             bail!("`weak_add.kind` must be grammar, vocab or answer");
         }
-        let lesson = if w.all_lessons { None } else { lesson_id };
-        db.conn.execute(
+        sql.push(format!(
             "INSERT INTO weak_items (kind, lesson_id, item, correct_form, date_added)
-             VALUES (?1,?2,?3,?4,?5)",
-            params![w.kind, lesson, w.item, w.correct_form, today],
-        )?;
-        added.push(format!("W{} = {}", db.conn.last_insert_rowid(), w.item));
+             VALUES ({},{},{},{},'{today}') RETURNING id",
+            lit(&w.kind),
+            num(lesson_id.filter(|_| !w.all_lessons)),
+            lit(&w.item),
+            lit(&w.correct_form)
+        ));
+    }
+    let mut added = vec![];
+    if !sql.is_empty() {
+        for (w, rows) in ops.weak_add.iter().zip(db.write(&sql.join(";")).await?) {
+            let id: i64 = rows
+                .first()
+                .context("the weak point was not added")?
+                .get(0)?;
+            added.push(format!("W{id} = {}", w.item));
+        }
     }
     if !added.is_empty() {
         out.summary
@@ -280,10 +356,10 @@ fn run(db: &Db, chat: &Chat, ops: Ops) -> Result<Applied> {
     }
 
     for id in &ops.weak_wrong {
-        update_weak(db, *id, "status='open', times_wrong=times_wrong+1")?;
+        update_weak(db, *id, "status='open', times_wrong=times_wrong+1").await?;
     }
     for id in &ops.weak_resolved {
-        update_weak(db, *id, "status='resolved'")?;
+        update_weak(db, *id, "status='resolved'").await?;
     }
     if !ops.weak_resolved.is_empty() {
         out.summary
@@ -298,51 +374,70 @@ fn run(db: &Db, chat: &Chat, ops: Ops) -> Result<Applied> {
             bail!("`review.status` must be done or partial");
         }
         out.summary.push(match chat.review_n {
-            Some(n) => db.mark_review(id, n, &r.status)?,
+            Some(n) => db.mark_review(id, n, &r.status).await?,
             None => format!("Lesson {id}: extra practice, schedule unchanged"),
         });
         if !r.notes.is_empty() {
-            db.conn.execute(
+            db.run(
                 "UPDATE lessons SET notes=?2 WHERE id=?1",
                 params![id, r.notes],
-            )?;
+            )
+            .await?;
         }
     }
     Ok(out)
 }
 
-fn add_vocab(db: &Db, lesson_id: Option<i64>, v: &VocabResult, today: &str) -> Result<()> {
-    if v.word.trim().is_empty() || v.meaning.trim().is_empty() {
-        bail!(
-            "the word `{}` is not in the data yet, so it needs both `word` and `meaning`",
-            v.word
-        );
+/// Keeps the old note when there is no new one.
+fn set_note(note: &str) -> String {
+    match note {
+        "" => String::new(),
+        note => format!(", note={}", lit(note)),
     }
-    let (status, wrong, asked) = match v.result {
-        None => ("new", 0, ""),
-        Some(Outcome::Correct) => ("ok", 0, today),
-        Some(Outcome::Wrong) => ("weak", 1, today),
-    };
-    db.conn.execute(
-        "INSERT INTO vocab (word, meaning, lesson_id, status, times_wrong, last_asked, note)
-         VALUES (?1,?2,?3,?4,?5,?6,?7)",
-        params![
-            v.word.trim(),
-            v.meaning.trim(),
-            lesson_id,
-            status,
-            wrong,
-            asked,
-            v.note
-        ],
-    )?;
-    Ok(())
 }
 
-fn update_weak(db: &Db, id: i64, set: &str) -> Result<()> {
+async fn add_vocab(
+    db: &Store,
+    lesson_id: Option<i64>,
+    words: &[VocabResult],
+    today: &str,
+) -> Result<()> {
+    let mut values: Vec<Value> = vec![];
+    for v in words {
+        if v.word.trim().is_empty() || v.meaning.trim().is_empty() {
+            bail!(
+                "the word `{}` is not in the data yet, so it needs both `word` and `meaning`",
+                v.word
+            );
+        }
+        let (status, wrong, asked) = match v.result {
+            None => ("new", 0i64, ""),
+            Some(Outcome::Correct) => ("ok", 0, today),
+            Some(Outcome::Wrong) => ("weak", 1, today),
+        };
+        values.extend([
+            v.word.trim().into(),
+            v.meaning.trim().into(),
+            lesson_id.into(),
+            status.into(),
+            wrong.into(),
+            asked.into(),
+            v.note.as_str().into(),
+        ]);
+    }
+    db.insert_many(
+        "vocab",
+        "word, meaning, lesson_id, status, times_wrong, last_asked, note",
+        7,
+        values,
+    )
+    .await
+}
+
+async fn update_weak(db: &Store, id: i64, set: &str) -> Result<()> {
     let n = db
-        .conn
-        .execute(&format!("UPDATE weak_items SET {set} WHERE id=?1"), [id])?;
+        .run(&format!("UPDATE weak_items SET {set} WHERE id=?1"), [id])
+        .await?;
     if n == 0 {
         bail!("there is no weak point W{id}");
     }
@@ -357,14 +452,30 @@ mod tests {
         "translation":"Mèo.","questions":[{"question":"Q?","model_answer":"A."}],
         "vocab":[{"word":"cat","meaning":"mèo"},{"word":"care","meaning":"chăm","result":"wrong"}]}}"#;
 
-    fn lesson_chat() -> (Db, i64) {
-        let db = Db::memory();
-        let id = db
-            .create_chat(ChatKind::Lesson, None, "New lesson", "Cat are nice.", "s")
-            .unwrap()
-            .row
-            .id;
-        (db, id)
+    async fn lesson_chat() -> (Db, i64) {
+        let db = Db::temp().await;
+        let chat = db
+            .create_chat(
+                ChatKind::Lesson,
+                None,
+                None,
+                "New lesson",
+                "Cat are nice.",
+                "s",
+                "Hi",
+            )
+            .await
+            .unwrap();
+        (db, chat.row.id)
+    }
+
+    async fn apply(db: &Db, chat_id: i64, json: &str) -> Result<()> {
+        let turn = Turn {
+            chat_id,
+            session_id: "s",
+            shown: "Good.",
+        };
+        store(db, &turn, Some(json), None).await
     }
 
     #[test]
@@ -376,11 +487,11 @@ mod tests {
         assert_eq!(block("nothing here"), None);
     }
 
-    #[test]
-    fn saves_lesson_then_grades_it() {
-        let (mut db, chat) = lesson_chat();
-        apply(&mut db, chat, LESSON).unwrap();
-        let l = db.lesson(1).unwrap();
+    #[tokio::test]
+    async fn saves_lesson_then_grades_it() {
+        let (db, chat) = lesson_chat().await;
+        apply(&db, chat, LESSON).await.unwrap();
+        let l = db.lesson(1).await.unwrap();
         assert_eq!(l.original, "Cats are nice.");
         assert_eq!(l.row.reviews.len(), 3);
         assert!(l.row.due.is_none());
@@ -389,46 +500,90 @@ mod tests {
             ("new", "weak")
         );
         assert!(
-            apply(&mut db, chat, LESSON).is_err(),
+            apply(&db, chat, LESSON).await.is_err(),
             "the lesson must not be saved twice"
         );
 
-        let graded = r#"{"questions":[{"no":1,"result":"wrong","note":"missing -s"}],
+        let graded = r#"{"questions":[{"no":1,"result":"wrong","note":"it's cats; missing -s"}],
             "vocab":[{"word":"Cat","result":"correct"}],
             "weak_add":[{"kind":"grammar","item":"-s","correct_form":"cats","all_lessons":true}]}"#;
-        let done = apply(&mut db, chat, graded).unwrap();
-        assert!(done.note_for_claude.contains("W1"));
-        let l = db.lesson(1).unwrap();
+        apply(&db, chat, graded).await.unwrap();
+        let saved = db.chat(chat).await.unwrap();
+        assert!(saved.started && saved.pending_note.contains("W1"));
+        let l = db.lesson(1).await.unwrap();
         assert_eq!(l.questions[0].status, "retype_needed");
         assert_eq!(l.questions[0].times_wrong, 1);
+        assert_eq!(l.questions[0].note, "it's cats; missing -s");
         assert_eq!(l.vocab[0].status, "ok");
     }
 
-    #[test]
-    fn bad_block_changes_nothing() {
-        let (mut db, chat) = lesson_chat();
-        apply(&mut db, chat, LESSON).unwrap();
+    #[tokio::test]
+    async fn bad_block_changes_nothing() {
+        let (db, chat) = lesson_chat().await;
+        apply(&db, chat, LESSON).await.unwrap();
         let bad = r#"{"questions":[{"no":1,"result":"wrong"},{"no":9,"result":"wrong"}]}"#;
-        assert!(apply(&mut db, chat, bad).is_err());
-        assert_eq!(db.lesson(1).unwrap().questions[0].times_wrong, 0);
+        assert!(apply(&db, chat, bad).await.is_err());
+        assert_eq!(db.lesson(1).await.unwrap().questions[0].times_wrong, 0);
+        assert_eq!(
+            db.messages(chat).await.unwrap().len(),
+            2,
+            "the failed reply is not stored"
+        );
     }
 
-    #[test]
-    fn review_marks_only_its_own_round() {
-        let (mut db, chat) = lesson_chat();
-        apply(&mut db, chat, LESSON).unwrap();
-        db.conn
-            .execute("UPDATE reviews SET due='2020-01-01' WHERE n<3", [])
+    #[tokio::test]
+    async fn review_marks_only_its_own_round() {
+        let (db, chat) = lesson_chat().await;
+        apply(&db, chat, LESSON).await.unwrap();
+        db.run("UPDATE reviews SET due='2020-01-01' WHERE n<3", ())
+            .await
             .unwrap();
+        let n = db.lesson_row(1).await.unwrap().due.map(|r| r.n);
         let c = db
-            .create_chat(ChatKind::Review, Some(1), "Review", "", "s2")
+            .create_chat(ChatKind::Review, Some(1), n, "Review", "", "s2", "Hi")
+            .await
             .unwrap();
         assert_eq!(c.review_n, Some(1));
         for _ in 0..2 {
-            apply(&mut db, c.row.id, r#"{"review":{"status":"done"}}"#).unwrap();
+            apply(&db, c.row.id, r#"{"review":{"status":"done"}}"#)
+                .await
+                .unwrap();
         }
-        let row = db.lesson_row(1).unwrap();
+        let row = db.lesson_row(1).await.unwrap();
         assert_eq!(row.reviews[0].status, "done");
         assert_eq!(row.due.unwrap().n, 2);
+    }
+
+    #[tokio::test]
+    async fn copies_everything_into_an_empty_database_only() {
+        let (db, chat) = lesson_chat().await;
+        apply(&db, chat, LESSON).await.unwrap();
+        let copy = Db::temp().await;
+        db.copy_to(&copy).await.unwrap();
+        assert_eq!(copy.lesson(1).await.unwrap(), db.lesson(1).await.unwrap());
+        assert_eq!(copy.messages(chat).await.unwrap().len(), 2);
+        assert!(db.copy_to(&copy).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn deleting_a_lesson_keeps_its_chat() {
+        let (db, chat) = lesson_chat().await;
+        apply(&db, chat, LESSON).await.unwrap();
+        db.delete_lesson(1).await.unwrap();
+        assert!(db.vocab().await.unwrap().is_empty());
+        assert_eq!(db.chat(chat).await.unwrap().row.lesson_id, None);
+        db.delete_chat(chat).await.unwrap();
+        assert!(db.messages(chat).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn resending_a_message_does_not_add_it_twice() {
+        let (db, chat) = lesson_chat().await;
+        db.add_question(chat, "Hi").await.unwrap();
+        assert_eq!(db.messages(chat).await.unwrap().len(), 1);
+        db.add_question(chat, "It's me; really?").await.unwrap();
+        let messages = db.messages(chat).await.unwrap();
+        assert_eq!(messages[1].text, "It's me; really?");
+        assert!(db.add_question(99, "Hi").await.is_err());
     }
 }

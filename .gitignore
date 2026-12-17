@@ -1,8 +1,12 @@
 /target
 /dist
-# Learning data: stays on this machine
+# Learning data and secrets: never committed
 /data
+*.db
+*.db-*
 .env
+.env.*
+!.env.example
 .DS_Store
 node_modules/
 crates/web/style/output.css

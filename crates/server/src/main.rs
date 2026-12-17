@@ -1,7 +1,6 @@
 mod chat;
 mod claude;
 mod db;
-mod import;
 mod save;
 
 use std::collections::HashMap;
@@ -9,7 +8,7 @@ use std::convert::Infallible;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -81,19 +80,24 @@ async fn main() -> Result<()> {
     let data = PathBuf::from(env.get("DATA_DIR", &root.join("data").to_string_lossy()));
     let cwd = data.join("claude");
     std::fs::create_dir_all(&cwd)?;
-    let mut db = Db::open(&data.join("english.db"))?;
+
+    let local = data.join("english.db");
+    let url = env.get("TURSO_DATABASE_URL", "");
+    let token = env.get("TURSO_AUTH_TOKEN", "");
+    let db = match (url.is_empty(), token.is_empty()) {
+        (true, true) => Db::open_local(&local).await?,
+        (false, false) => Db::open_cloud(&url, &token).await?,
+        _ => bail!("set both TURSO_DATABASE_URL and TURSO_AUTH_TOKEN in .env, or neither"),
+    };
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] => {}
-        ["import", file] => {
-            println!("{}", import::run(&mut db, &PathBuf::from(file))?);
-            return Ok(());
-        }
-        _ => bail!("usage: english-teacher [import <file.json>]"),
+        ["upload"] => return upload(&local, &db, &url).await,
+        ["upload", file] => return upload(FsPath::new(file), &db, &url).await,
+        _ => bail!("usage: english-teacher [upload [file.db]]"),
     }
 
-    db.backup(&data.join("backups"))?;
     let app = App::new(
         db,
         claude::Config {
@@ -105,6 +109,12 @@ async fn main() -> Result<()> {
         },
     );
     app.fill_spare();
+    let backups = app.clone();
+    tokio::spawn(async move {
+        if let Err(e) = backups.db.backup(&data.join("backups")).await {
+            eprintln!("Today's backup failed: {e:#}");
+        }
+    });
 
     let port: u16 = env.get("PORT", "4321").parse().context("PORT")?;
     let router = Router::new()
@@ -130,6 +140,19 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Fills a new Turso database from a file on this machine (the old local data or a backup).
+async fn upload(file: &FsPath, db: &Db, url: &str) -> Result<()> {
+    if url.is_empty() {
+        bail!("set TURSO_DATABASE_URL and TURSO_AUTH_TOKEN in .env first");
+    }
+    if !file.exists() {
+        bail!("there is no file {}", file.display());
+    }
+    let rows = Db::open_local(file).await?.copy_to(db).await?;
+    println!("Uploaded {rows} rows from {} to {url}", file.display());
+    Ok(())
+}
+
 fn is_local(port: u16, headers: &HeaderMap) -> bool {
     let known = |host: &str| {
         host.strip_suffix(&format!(":{port}"))
@@ -150,42 +173,33 @@ async fn local_only(port: u16, req: Request, next: Next) -> Response {
 }
 
 async fn overview(State(app): AppState) -> Api<Overview> {
-    Ok(Json(app.with_db(|db| db.overview())?))
+    Ok(Json(app.db.overview().await?))
 }
 
 async fn vocab(State(app): AppState) -> Api<Vec<Vocab>> {
-    Ok(Json(app.with_db(|db| db.vocab())?))
+    Ok(Json(app.db.vocab().await?))
 }
 
 async fn lesson(State(app): AppState, Path(id): Path<i64>) -> Api<LessonDetail> {
-    Ok(Json(app.with_db(|db| db.lesson(id))?))
+    Ok(Json(app.db.lesson(id).await?))
 }
 
 async fn delete_lesson(State(app): AppState, Path(id): Path<i64>) -> Api<()> {
-    Ok(Json(app.with_db(|db| db.delete_lesson(id))?))
+    Ok(Json(app.db.delete_lesson(id).await?))
 }
 
 async fn new_chat(State(app): AppState, Json(req): Json<NewChat>) -> Api<i64> {
-    Ok(Json(app.start_chat(req)?))
+    Ok(Json(app.start_chat(req).await?))
 }
 
 async fn chat_detail(State(app): AppState, Path(id): Path<i64>) -> Api<ChatDetail> {
-    let detail = app.with_db(|db| {
-        let chat = db.chat(id)?;
-        let (review_n, chat) = (chat.review_n, chat.row);
-        Ok(ChatDetail {
-            review_n,
-            messages: db.messages(id)?,
-            lesson: chat.lesson_id.map(|l| db.lesson_row(l)).transpose()?,
-            chat,
-        })
-    })?;
-    app.warm(id);
+    let (chat, detail) = app.db.chat_detail(id).await?;
+    app.warm(&chat);
     Ok(Json(detail))
 }
 
 async fn delete_chat(State(app): AppState, Path(id): Path<i64>) -> Api<()> {
-    Ok(Json(app.delete_chat(id)?))
+    Ok(Json(app.delete_chat(id).await?))
 }
 
 async fn live(
@@ -198,21 +212,19 @@ async fn live(
 }
 
 async fn send(State(app): AppState, Path(id): Path<i64>, Json(req): Json<SendMessage>) -> Api<()> {
-    Ok(Json(app.send(id, Some(&req.text))?))
+    Ok(Json(app.send(id, Some(&req.text)).await?))
 }
 
 async fn retry(State(app): AppState, Path(id): Path<i64>) -> Api<()> {
-    Ok(Json(app.send(id, None)?))
+    Ok(Json(app.send(id, None).await?))
 }
 
 /// The learner marks the review as done (when the teacher has not).
 async fn review_done(State(app): AppState, Path(id): Path<i64>) -> Api<()> {
-    app.with_db(|db| {
-        let chat = db.chat(id)?;
-        let (Some(lesson), Some(n)) = (chat.row.lesson_id, chat.review_n) else {
-            bail!("this chat is not a scheduled review");
-        };
-        db.mark_review(lesson, n, "done")
-    })?;
+    let chat = app.db.chat(id).await?;
+    let (Some(lesson), Some(n)) = (chat.row.lesson_id, chat.review_n) else {
+        return Err(anyhow!("this chat is not a scheduled review").into());
+    };
+    app.db.mark_review(lesson, n, "done").await?;
     Ok(Json(()))
 }
