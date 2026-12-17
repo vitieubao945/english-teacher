@@ -3,20 +3,16 @@
 
 use std::ops::Deref;
 use std::path::Path;
-use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use chrono::{Days, Local, NaiveDate};
 use english_core::*;
-use libsql::params::IntoParams;
-use libsql::{Builder, Connection, Database, Row, TransactionBehavior, Value, params};
+
+use crate::sql::{Database, Row, Session, Turso, lit, num};
 
 /// Days after the lesson for each review round.
 pub const REVIEW_DAYS: [u64; 3] = [1, 3, 7];
-
-/// Give up when Turso does not answer.
-const WAIT: Duration = Duration::from_secs(15);
 
 /// Parents before children, so a copy never breaks a reference.
 const TABLES: [&str; 7] = [
@@ -113,16 +109,6 @@ fn now() -> String {
     Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
-/// Text as an SQL literal, for statements that are sent together.
-pub fn lit(text: &str) -> String {
-    format!("'{}'", text.replace('\0', "").replace('\'', "''"))
-}
-
-/// A number as an SQL literal.
-pub fn num(n: Option<i64>) -> String {
-    n.map_or("NULL".into(), |n| n.to_string())
-}
-
 #[derive(Clone)]
 pub struct Chat {
     pub row: ChatRow,
@@ -140,30 +126,12 @@ pub struct Db {
 
 /// Queries, inside or outside a transaction.
 pub struct Store {
-    source: Source,
+    database: Arc<Database>,
+    session: Option<Session>,
 }
 
-enum Source {
-    Transaction(Connection),
-    Shared(Box<Shared>),
-}
-
-struct Shared {
-    database: Database,
-    cloud: bool,
-    open: Mutex<Open>,
-}
-
-struct Open {
-    conn: Connection,
-    since: (Instant, SystemTime),
-}
-
-/// A transaction: dropped without `commit`, it changes nothing.
-pub struct Tx {
-    store: Store,
-    tx: libsql::Transaction,
-}
+/// A transaction. Always finish it: until then, nobody else can write.
+pub struct Tx(Store);
 
 impl Deref for Db {
     type Target = Store;
@@ -175,64 +143,30 @@ impl Deref for Db {
 impl Deref for Tx {
     type Target = Store;
     fn deref(&self) -> &Store {
-        &self.store
+        &self.0
     }
 }
 
 impl Tx {
     pub async fn commit(self) -> Result<()> {
-        limit(self.tx.commit()).await
+        self.0.end("COMMIT").await
     }
 
     pub async fn rollback(self) -> Result<()> {
-        limit(self.tx.rollback()).await
-    }
-}
-
-async fn limit<T>(work: impl Future<Output = libsql::Result<T>>) -> Result<T> {
-    match tokio::time::timeout(WAIT, work).await {
-        Ok(result) => Ok(result?),
-        Err(_) => {
-            Err(libsql::Error::ConnectionFailed("the database does not answer".into()).into())
-        }
-    }
-}
-
-fn connect(database: &Database) -> Result<Open> {
-    let conn = database.connect()?;
-    conn.busy_timeout(Duration::from_secs(5))?;
-    Ok(Open {
-        conn,
-        since: (Instant::now(), SystemTime::now()),
-    })
-}
-
-impl Open {
-    /// `Instant` stops while the machine sleeps, `SystemTime` does not. After a sleep the
-    /// network connection is dead, but using it would only fail after a long wait.
-    fn slept(&self) -> bool {
-        let wall = self.since.1.elapsed().unwrap_or_default();
-        wall.saturating_sub(self.since.0.elapsed()) > Duration::from_secs(5)
+        self.0.end("ROLLBACK").await
     }
 }
 
 impl Db {
     pub async fn open_local(path: &Path) -> Result<Self> {
-        let database = Builder::new_local(path)
-            .build()
-            .await
-            .with_context(|| format!("open {}", path.display()))?;
-        let db = Self::new(database, false)?;
+        let db = Self::new(Database::File(path.into()), false);
         db.batch("PRAGMA journal_mode=WAL").await?;
         db.create_tables().await?;
         Ok(db)
     }
 
     pub async fn open_cloud(url: &str, token: &str) -> Result<Self> {
-        let database = Builder::new_remote(url.into(), token.into())
-            .build()
-            .await?;
-        let db = Self::new(database, true)?;
+        let db = Self::new(Database::Turso(Turso::new(url, token)?), true);
         db.create_tables().await.context(
             "cannot open the Turso database. Check the network, TURSO_DATABASE_URL and \
              TURSO_AUTH_TOKEN. A free database that was not used for 10 days is archived: \
@@ -241,17 +175,12 @@ impl Db {
         Ok(db)
     }
 
-    fn new(database: Database, cloud: bool) -> Result<Self> {
-        let open = Mutex::new(connect(&database)?);
-        let source = Source::Shared(Box::new(Shared {
-            database,
-            cloud,
-            open,
-        }));
-        Ok(Self {
-            store: Store { source },
-            cloud,
-        })
+    fn new(database: Database, cloud: bool) -> Self {
+        let store = Store {
+            database: Arc::new(database),
+            session: None,
+        };
+        Self { store, cloud }
     }
 
     async fn create_tables(&self) -> Result<()> {
@@ -271,13 +200,10 @@ impl Db {
     }
 
     pub async fn begin(&self) -> Result<Tx> {
-        let conn = self.conn(true)?;
-        let tx = limit(conn.transaction_with_behavior(TransactionBehavior::Immediate)).await?;
-        let source = Source::Transaction((*tx).clone());
-        Ok(Tx {
-            store: Store { source },
-            tx,
-        })
+        Ok(Tx(Store {
+            database: self.database.clone(),
+            session: Some(self.database.begin().await?),
+        }))
     }
 
     /// One backup a day, keeping the last 14.
@@ -313,8 +239,7 @@ impl Db {
         let tables = self
             .batch(&TABLES.map(|t| format!("SELECT * FROM {t}")).join(";"))
             .await?;
-        let tx = target.begin().await?;
-        let used = tx
+        let used = target
             .batch(
                 &TABLES
                     .map(|t| format!("SELECT 1 FROM {t} LIMIT 1"))
@@ -324,23 +249,21 @@ impl Db {
         if used.iter().any(|rows| !rows.is_empty()) {
             bail!("the target database already has data, refusing to overwrite it");
         }
-        let mut total = 0;
+        let mut sql = vec![];
         for (table, rows) in TABLES.into_iter().zip(&tables) {
-            let Some(first) = rows.first() else { continue };
-            let width = first.column_count();
-            let columns: Vec<&str> = (0..width).filter_map(|i| first.column_name(i)).collect();
-            let mut values = vec![];
-            for row in rows {
-                for i in 0..width {
-                    values.push(row.get_value(i)?);
-                }
+            for rows in rows.chunks(100) {
+                let values: Vec<String> = rows.iter().map(Row::literal).collect();
+                sql.push(format!(
+                    "INSERT INTO {table} ({}) VALUES {}",
+                    rows[0].columns().join(","),
+                    values.join(",")
+                ));
             }
-            tx.insert_many(table, &columns.join(", "), columns.len(), values)
-                .await?;
-            total += rows.len();
         }
-        tx.commit().await?;
-        Ok(total)
+        if !sql.is_empty() {
+            target.write(&sql.join(";")).await?;
+        }
+        Ok(tables.iter().map(Vec::len).sum())
     }
 
     pub async fn overview(&self) -> Result<Overview> {
@@ -370,89 +293,30 @@ impl Db {
 impl Store {
     // ----- Helpers -------------------------------------------------------
 
-    /// A connection. `own`: not used by anyone else (Turso keeps users apart by itself).
-    fn conn(&self, own: bool) -> Result<Connection> {
-        match &self.source {
-            Source::Transaction(conn) => Ok(conn.clone()),
-            Source::Shared(s) if own && !s.cloud => Ok(connect(&s.database)?.conn),
-            Source::Shared(s) => {
-                let mut open = s.open.lock().unwrap();
-                if open.slept() {
-                    *open = connect(&s.database)?;
-                }
-                Ok(open.conn.clone())
-            }
-        }
-    }
-
-    async fn send<T>(&self, work: impl Future<Output = libsql::Result<T>>) -> Result<T> {
-        let result = limit(work).await;
-        // The next request starts with a fresh network connection.
-        if result.is_err()
-            && let Source::Shared(s) = &self.source
-        {
-            *s.open.lock().unwrap() = connect(&s.database)?;
-        }
-        result
-    }
-
     /// Runs statements separated by `;` in one trip. Returns the rows of each statement.
     pub async fn batch(&self, sql: &str) -> Result<Vec<Vec<Row>>> {
-        self.batch_on(self.conn(false)?, sql).await
-    }
-
-    async fn batch_on(&self, conn: Connection, sql: &str) -> Result<Vec<Vec<Row>>> {
-        let mut results = self.send(conn.execute_batch(sql)).await?;
-        let mut out = vec![];
-        while let Some(rows) = results.next_stmt_row() {
-            let mut list = vec![];
-            if let Some(mut rows) = rows {
-                while let Some(row) = rows.next().await? {
-                    list.push(row);
-                }
-            }
-            out.push(list);
+        match &self.session {
+            Some(session) => self.database.run_in(session, sql, false).await,
+            None => self.database.run(sql).await,
         }
-        Ok(out)
     }
 
     /// Like `batch`, but all or nothing.
     pub async fn write(&self, sql: &str) -> Result<Vec<Vec<Row>>> {
-        if matches!(self.source, Source::Transaction(_)) {
+        if self.session.is_some() {
             return self.batch(sql).await;
         }
-        let sql = format!(
-            "BEGIN IMMEDIATE; {}; COMMIT",
-            sql.trim_end_matches([';', '\n'])
-        );
-        // If it fails, closing this connection rolls everything back.
-        let mut results = self.batch_on(self.conn(true)?, &sql).await?;
+        // If a statement fails, the COMMIT is not reached and nothing changes.
+        let mut results = self
+            .batch(&format!("BEGIN IMMEDIATE; {sql}; COMMIT"))
+            .await?;
         results.remove(0);
         Ok(results)
     }
 
-    /// Runs one statement. Returns the number of changed rows.
-    pub async fn run(&self, sql: &str, params: impl IntoParams) -> Result<u64> {
-        let conn = self.conn(false)?;
-        self.send(conn.execute(sql, params)).await
-    }
-
-    /// Inserts many rows with few statements.
-    pub async fn insert_many(
-        &self,
-        table: &str,
-        columns: &str,
-        width: usize,
-        values: Vec<Value>,
-    ) -> Result<()> {
-        for chunk in values.chunks(width * 100) {
-            let row = format!("({})", vec!["?"; width].join(","));
-            let rows = vec![row; chunk.len() / width].join(",");
-            self.run(
-                &format!("INSERT INTO {table} ({columns}) VALUES {rows}"),
-                chunk.to_vec(),
-            )
-            .await?;
+    async fn end(self, how: &str) -> Result<()> {
+        if let Some(session) = &self.session {
+            self.database.run_in(session, how, true).await?;
         }
         Ok(())
     }
@@ -484,10 +348,10 @@ impl Store {
 
     /// Marks a review round. Returns a short description.
     pub async fn mark_review(&self, lesson_id: i64, n: i64, status: &str) -> Result<String> {
-        self.run(
-            "UPDATE reviews SET status=?3 WHERE lesson_id=?1 AND n=?2",
-            params![lesson_id, n, status],
-        )
+        self.write(&format!(
+            "UPDATE reviews SET status={} WHERE lesson_id={lesson_id} AND n={n}",
+            lit(status)
+        ))
         .await?;
         Ok(match status {
             "done" => format!("Lesson {lesson_id}: round {n} done"),
@@ -614,10 +478,10 @@ impl Store {
 
     /// Gives a chat a session that Claude Code does not know yet.
     pub async fn new_session(&self, chat_id: i64, session_id: &str) -> Result<()> {
-        self.run(
-            "UPDATE chats SET session_id=?2, started=0 WHERE id=?1",
-            params![chat_id, session_id],
-        )
+        self.write(&format!(
+            "UPDATE chats SET session_id={}, started=0 WHERE id={chat_id}",
+            lit(session_id)
+        ))
         .await?;
         Ok(())
     }

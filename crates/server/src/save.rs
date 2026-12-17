@@ -2,11 +2,11 @@
 
 use anyhow::{Context, Result, bail};
 use english_core::ChatKind;
-use libsql::{Value, params};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashSet};
 
-use crate::db::{Chat, Db, Store, lit, num, today};
+use crate::db::{Chat, Db, Store, today};
+use crate::sql::{DbError, lit, num};
 
 const OPEN: &str = "<save>";
 const CLOSE: &str = "</save>";
@@ -180,7 +180,7 @@ pub async fn store(
 
 /// True if Claude can fix this error by sending a better block (not a database failure).
 pub fn is_block_error(e: &anyhow::Error) -> bool {
-    !e.chain().any(|c| c.is::<libsql::Error>())
+    !e.chain().any(|c| c.is::<DbError>())
 }
 
 async fn run(db: &Store, chat: &Chat, mut ops: Ops) -> Result<Applied> {
@@ -205,26 +205,23 @@ async fn run(db: &Store, chat: &Chat, mut ops: Ops) -> Result<Applied> {
         let id = db
             .insert_lesson(&l.title, &original, &l.translation, &l.notes)
             .await?;
-        let mut values: Vec<Value> = vec![];
-        for (no, q) in (1i64..).zip(&l.questions) {
-            values.extend([id.into(), no.into()]);
-            values.extend(
-                [&q.question, &q.model_answer, &today, &q.note].map(|s| Value::from(s.clone())),
-            );
-        }
-        db.insert_many(
-            "questions",
-            "lesson_id, no, question, model_answer, last_asked, note",
-            6,
-            values,
-        )
+        let rows: Vec<String> = (1..)
+            .zip(&l.questions)
+            .map(|(no, q)| {
+                let (question, answer) = (lit(&q.question), lit(&q.model_answer));
+                format!("({id},{no},{question},{answer},'{today}',{})", lit(&q.note))
+            })
+            .collect();
+        db.write(&format!(
+            "INSERT INTO questions (lesson_id, no, question, model_answer, last_asked, note)
+             VALUES {};
+             UPDATE chats SET lesson_id={id}, title={} WHERE id={}",
+            rows.join(","),
+            lit(&format!("Lesson {id}: {}", l.title)),
+            chat.row.id
+        ))
         .await?;
         add_vocab(db, Some(id), &l.vocab, &today).await?;
-        db.run(
-            "UPDATE chats SET lesson_id=?2, title=?3 WHERE id=?1",
-            params![chat.row.id, id, format!("Lesson {id}: {}", l.title)],
-        )
-        .await?;
         lesson_id = Some(id);
         out.summary.push(format!(
             "Saved lesson {id}: {} (questions: {}, words: {})",
@@ -378,10 +375,10 @@ async fn run(db: &Store, chat: &Chat, mut ops: Ops) -> Result<Applied> {
             None => format!("Lesson {id}: extra practice, schedule unchanged"),
         });
         if !r.notes.is_empty() {
-            db.run(
-                "UPDATE lessons SET notes=?2 WHERE id=?1",
-                params![id, r.notes],
-            )
+            db.write(&format!(
+                "UPDATE lessons SET notes={} WHERE id={id}",
+                lit(&r.notes)
+            ))
             .await?;
         }
     }
@@ -402,7 +399,7 @@ async fn add_vocab(
     words: &[VocabResult],
     today: &str,
 ) -> Result<()> {
-    let mut values: Vec<Value> = vec![];
+    let mut rows = vec![];
     for v in words {
         if v.word.trim().is_empty() || v.meaning.trim().is_empty() {
             bail!(
@@ -411,34 +408,36 @@ async fn add_vocab(
             );
         }
         let (status, wrong, asked) = match v.result {
-            None => ("new", 0i64, ""),
+            None => ("new", 0, ""),
             Some(Outcome::Correct) => ("ok", 0, today),
             Some(Outcome::Wrong) => ("weak", 1, today),
         };
-        values.extend([
-            v.word.trim().into(),
-            v.meaning.trim().into(),
-            lesson_id.into(),
-            status.into(),
-            wrong.into(),
-            asked.into(),
-            v.note.as_str().into(),
-        ]);
+        rows.push(format!(
+            "({},{},{},'{status}',{wrong},'{asked}',{})",
+            lit(v.word.trim()),
+            lit(v.meaning.trim()),
+            num(lesson_id),
+            lit(&v.note)
+        ));
     }
-    db.insert_many(
-        "vocab",
-        "word, meaning, lesson_id, status, times_wrong, last_asked, note",
-        7,
-        values,
-    )
-    .await
+    if !rows.is_empty() {
+        db.write(&format!(
+            "INSERT INTO vocab (word, meaning, lesson_id, status, times_wrong, last_asked, note)
+             VALUES {}",
+            rows.join(",")
+        ))
+        .await?;
+    }
+    Ok(())
 }
 
 async fn update_weak(db: &Store, id: i64, set: &str) -> Result<()> {
-    let n = db
-        .run(&format!("UPDATE weak_items SET {set} WHERE id=?1"), [id])
+    let changed = db
+        .write(&format!(
+            "UPDATE weak_items SET {set} WHERE id={id} RETURNING id"
+        ))
         .await?;
-    if n == 0 {
+    if changed[0].is_empty() {
         bail!("there is no weak point W{id}");
     }
     Ok(())
@@ -535,7 +534,7 @@ mod tests {
     async fn review_marks_only_its_own_round() {
         let (db, chat) = lesson_chat().await;
         apply(&db, chat, LESSON).await.unwrap();
-        db.run("UPDATE reviews SET due='2020-01-01' WHERE n<3", ())
+        db.write("UPDATE reviews SET due='2020-01-01' WHERE n<3")
             .await
             .unwrap();
         let n = db.lesson_row(1).await.unwrap().due.map(|r| r.n);
@@ -585,5 +584,56 @@ mod tests {
         let messages = db.messages(chat).await.unwrap();
         assert_eq!(messages[1].text, "It's me; really?");
         assert!(db.add_question(99, "Hi").await.is_err());
+    }
+
+    /// Saves a whole lesson on a real Turso database, then rolls it back. Run it with
+    /// `TURSO_DATABASE_URL=... TURSO_AUTH_TOKEN=... cargo test -- --ignored`.
+    #[tokio::test]
+    #[ignore = "needs a Turso database"]
+    async fn works_on_turso() {
+        let env = |key| std::env::var(key).unwrap();
+        let db = Db::open_cloud(&env("TURSO_DATABASE_URL"), &env("TURSO_AUTH_TOKEN"))
+            .await
+            .unwrap();
+        let before = db.overview().await.unwrap();
+
+        let tx = db.begin().await.unwrap();
+        let chat = tx
+            .create_chat(
+                ChatKind::Lesson,
+                None,
+                None,
+                "It's; new",
+                "Cat are",
+                "s",
+                "Hi",
+            )
+            .await
+            .unwrap();
+        assert_eq!(chat.row.title, "It's; new");
+        run(&tx, &chat, serde_json::from_str(LESSON).unwrap())
+            .await
+            .unwrap();
+        let chat = tx.chat(chat.row.id).await.unwrap();
+        let graded = r#"{"questions":[{"no":1,"result":"wrong","note":"it's"}],
+            "vocab":[{"word":"Cat","result":"correct"}],
+            "weak_add":[{"kind":"grammar","item":"-s","correct_form":"cats"}]}"#;
+        run(&tx, &chat, serde_json::from_str(graded).unwrap())
+            .await
+            .unwrap();
+        let lesson = tx.lesson(chat.row.lesson_id.unwrap()).await.unwrap();
+        assert_eq!(lesson.original, "Cats are");
+        assert_eq!(lesson.questions[0].note, "it's");
+        assert_eq!((lesson.vocab.len(), lesson.weak_items.len()), (2, 1));
+        // A failed statement must not block the database: the rollback still works.
+        assert!(tx.batch("SELECT * FROM no_such_table").await.is_err());
+        tx.rollback().await.unwrap();
+
+        assert!(
+            db.write("SELECT 1; SELECT * FROM no_such_table")
+                .await
+                .is_err()
+        );
+        assert_eq!(db.overview().await.unwrap(), before);
     }
 }

@@ -97,7 +97,7 @@ database, put its URL and token in `.env`, then run `english-teacher upload data
 | Path | Contents |
 |---|---|
 | `crates/core` | Types shared through the API |
-| `crates/server` | axum + libSQL; `claude.rs` (Claude process), `chat.rs` (turns), `save.rs` (saving results) |
+| `crates/server` | axum; `sql.rs` (SQLite file or Turso HTTP API), `db.rs` (data), `claude.rs` (Claude process), `chat.rs` (turns), `save.rs` (saving results) |
 | `crates/web` | Leptos + Rust/UI |
 
 The server listens on 127.0.0.1 only and rejects requests from other websites. It has no login, so do

@@ -2,6 +2,7 @@ mod chat;
 mod claude;
 mod db;
 mod save;
+mod sql;
 
 use std::collections::HashMap;
 use std::convert::Infallible;
