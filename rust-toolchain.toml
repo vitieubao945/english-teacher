@@ -1,0 +1,7 @@
+# Rust/UI (Leptos components) needs nightly. The date is pinned for stable builds; to upgrade,
+# change the date, then run `cargo test` and `trunk build` again.
+[toolchain]
+channel = "nightly-2026-12-13"
+components = ["rustfmt", "clippy"]
+targets = ["wasm32-unknown-unknown"]
+profile = "minimal"

@@ -1,0 +1,24 @@
+[package]
+name = "english-web"
+description = "Leptos (CSR) + Rust/UI front end, built with Trunk, served by the server from dist/"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+english-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+leptos = { version = "0.8", features = ["csr", "nightly"] }
+console_error_panic_hook = "0.1"
+gloo-net = { version = "0.8", default-features = false, features = ["http", "json"] }
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+wasm-bindgen = "0.2"
+web-sys = { version = "0.3", features = ["CssStyleDeclaration", "Element", "EventSource", "HtmlElement", "HtmlTextAreaElement", "KeyboardEvent", "Location", "MessageEvent", "Storage", "Window"] }
+tw_merge = { version = "0.1.22", features = ["variant"] }
+icons = { version = "0.19.0", features = ["leptos"] }
+leptos_ui = "0.3.22"
+strum = "0.28.0"
+
+[package.metadata.leptos]
+tailwind-input-file = "style/tailwind.css"

@@ -1,0 +1,9 @@
+[package]
+name = "english-core"
+description = "Types shared by the server and the web UI"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true

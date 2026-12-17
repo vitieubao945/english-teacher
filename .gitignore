@@ -1,0 +1,8 @@
+/target
+/dist
+# Learning data: stays on this machine
+/data
+.env
+.DS_Store
+node_modules/
+crates/web/style/output.css

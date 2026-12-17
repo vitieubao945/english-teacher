@@ -1,0 +1,13 @@
+[build]
+target = "index.html"
+dist = "../../dist"
+
+[watch]
+watch = [".", "../core"]
+ignore = ["style/output.css", "node_modules"]
+
+# Build the Tailwind v4 CSS before Trunk bundles the app.
+[[hooks]]
+stage = "pre_build"
+command = "npx"
+command_arguments = ["@tailwindcss/cli", "-i", "style/tailwind.css", "-o", "style/output.css", "--minify"]

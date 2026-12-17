@@ -1,0 +1,21 @@
+[package]
+name = "english-teacher"
+description = "Local server: SQLite + Claude Code CLI"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+english-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow = "1"
+axum = "0.8"
+chrono = "0.4"
+dotenvy = "0.15"
+futures-util = "0.3"
+rusqlite = { version = "0.37", features = ["bundled"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "process", "io-util", "sync", "time", "signal"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tower-http = { version = "0.6", features = ["fs"] }
+uuid = { version = "1", features = ["v4"] }
