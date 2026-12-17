@@ -224,6 +224,15 @@ pub fn ChatPage(id: i64) -> impl IntoView {
         });
     };
 
+    // The start of a review is read from the top: first the text, then the questions.
+    let is_review = move |d: &ChatDetail| d.chat.kind == ChatKind::Review && d.text.is_some();
+    let opening = move || {
+        detail.with_untracked(|d| {
+            d.as_ref()
+                .is_some_and(|d| is_review(d) && d.messages.len() <= 2)
+        })
+    };
+
     // Live state. A new `rev` means the message list changed: reload it before updating
     // the screen, so the visible text never flickers.
     let latest = StoredValue::new(Live::default());
@@ -248,7 +257,7 @@ pub fn ChatPage(id: i64) -> impl IntoView {
                         detail.set(Some(d));
                         known_rev.set_value(Some(rev));
                         live.set(latest.get_value());
-                        if follow {
+                        if follow && !opening() {
                             to_bottom();
                         }
                     }
@@ -277,7 +286,7 @@ pub fn ChatPage(id: i64) -> impl IntoView {
         if known_rev.get_value() != Some(l.rev) {
             refresh();
         } else if !loading.get_value() {
-            let follow = near_bottom();
+            let follow = near_bottom() && !opening();
             live.set(l);
             if follow {
                 to_bottom();
@@ -394,7 +403,18 @@ pub fn ChatPage(id: i64) -> impl IntoView {
                     key=|m| m.id
                     let:message
                 >
-                    <Bubble message />
+                    {
+                        let text = detail
+                            .with_untracked(|d| {
+                                let d = d.as_ref().filter(|d| is_review(d))?;
+                                let first = d.messages.first()?.id == message.id;
+                                d.text.clone().filter(|_| first)
+                            });
+                        view! {
+                            <Bubble message />
+                            {text.map(|text| view! { <ReadingText text /> })}
+                        }
+                    }
                 </For>
                 {move || (busy.get()).then(|| view! { <Typing live /> })}
                 <Show when=stuck>
@@ -429,21 +449,14 @@ pub fn ChatPage(id: i64) -> impl IntoView {
             title=Signal::derive(move || lesson.get().map(|(_, t)| t).unwrap_or_default())
             class="sm:max-w-2xl"
         >
-            {move || lesson.get().map(|(id, _)| view! { <LessonText id /> })}
-        </Modal>
-    }
-}
-
-#[component]
-fn LessonText(id: i64) -> impl IntoView {
-    let text = LocalResource::new(move || api::lesson(id));
-    view! {
-        {move || {
-            text.get()
-                .map(|r| match r {
-                    Ok(l) => {
+            <p class="leading-relaxed whitespace-pre-wrap">
+                {move || detail.with(|d| d.as_ref()?.text.clone())}
+            </p>
+            {move || {
+                lesson
+                    .get()
+                    .map(|(id, _)| {
                         view! {
-                            <p class="leading-relaxed whitespace-pre-wrap">{l.original}</p>
                             <a
                                 class="text-sm underline underline-offset-4"
                                 href=Route::Lesson(id).href()
@@ -451,11 +464,20 @@ fn LessonText(id: i64) -> impl IntoView {
                                 "Open the lesson page (with translation and answers)"
                             </a>
                         }
-                            .into_any()
-                    }
-                    Err(e) => view! { <p class="text-destructive">{e}</p> }.into_any(),
-                })
-        }}
+                    })
+            }}
+        </Modal>
+    }
+}
+
+/// The lesson text above the review questions. It can be folded to practise from memory.
+#[component]
+fn ReadingText(text: String) -> impl IntoView {
+    view! {
+        <details open class="rounded-xl border bg-card px-5 py-4">
+            <summary class="cursor-pointer font-medium">"Reading text"</summary>
+            <p class="mt-3 leading-relaxed whitespace-pre-wrap">{text}</p>
+        </details>
     }
 }
 

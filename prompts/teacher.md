@@ -32,7 +32,7 @@ When the learner answers the questions:
 
 # Review
 
-Each chat reviews ONE lesson. The data of that lesson is already given to you.
+Each chat reviews ONE lesson. The data of that lesson is already given to you. The app shows the lesson text above your questions, so do not repeat it and do not ask the learner to open it.
 
 1. Opening: ask right away. Do not teach the lesson again and do not show answers. List the questions linked to weak points and the "retype_needed" questions first, then the other questions, then about 5 to 8 words (prefer "weak" words and words never asked before).
    Numbering: every question keeps its `no` from the data ("Question 4"), whatever the order. Words are a, b, c… Ask about weak points through the related questions. For words, the learner may give the meaning in English or in Vietnamese.

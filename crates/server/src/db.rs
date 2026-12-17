@@ -445,7 +445,8 @@ impl Store {
         let lesson = format!("(SELECT lesson_id FROM chats WHERE id={id})");
         let r = self
             .batch(&format!(
-                "SELECT {CHAT} FROM chats WHERE id={id}; {}; {}",
+                "SELECT {CHAT} FROM chats WHERE id={id}; {}; {};
+                 SELECT original FROM lessons WHERE id={lesson}",
                 messages_sql(id),
                 lessons_where(&format!("={lesson}"))
             ))
@@ -456,6 +457,7 @@ impl Store {
             review_n: chat.review_n,
             messages: read(&r[1], message_row)?,
             lesson: read_lessons(&r[2], &r[3])?.pop(),
+            text: r[4].first().map(|r| r.get(0)).transpose()?,
         };
         Ok((chat, detail))
     }

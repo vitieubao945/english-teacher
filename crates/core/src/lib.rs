@@ -131,6 +131,8 @@ pub struct ChatDetail {
     pub lesson: Option<LessonRow>,
     /// The review round this chat completes.
     pub review_n: Option<i64>,
+    /// The English text of the lesson.
+    pub text: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
