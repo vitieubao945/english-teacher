@@ -212,7 +212,7 @@ async fn run(db: &Store, chat: &Chat, mut ops: Ops) -> Result<Applied> {
             chat.row.id
         ))
         .await?;
-        add_vocab(db, Some(id), &l.vocab, &today).await?;
+        add_vocab(db, chat.row.id, Some(id), &l.vocab, &today).await?;
         lesson_id = Some(id);
         out.summary.push(format!(
             "Saved lesson {id}: {} (questions: {}, words: {})",
@@ -243,7 +243,8 @@ async fn run(db: &Store, chat: &Chat, mut ops: Ops) -> Result<Applied> {
             };
             sql.push(format!(
                 "UPDATE questions SET status='{status}', times_wrong=times_wrong+{add},
-                    last_asked='{today}'{} WHERE lesson_id={id} AND no={no}",
+                    last_asked='{today}', {}{} WHERE lesson_id={id} AND no={no}",
+                set_wrong_chat(q.result, chat.row.id),
                 set_note(&q.note)
             ));
             if add == 0 { right += 1 } else { wrong += 1 }
@@ -287,7 +288,8 @@ async fn run(db: &Store, chat: &Chat, mut ops: Ops) -> Result<Applied> {
             if let Some(row) = found.first() {
                 sql.push(format!(
                     "UPDATE vocab SET status='{status}', times_wrong=times_wrong+{add},
-                        last_asked='{today}'{} WHERE id={}",
+                        last_asked='{today}', {}{} WHERE id={}",
+                    set_wrong_chat(outcome, chat.row.id),
                     set_note(&v.note),
                     row.get::<i64>(0)?
                 ));
@@ -300,7 +302,7 @@ async fn run(db: &Store, chat: &Chat, mut ops: Ops) -> Result<Applied> {
         if !sql.is_empty() {
             db.write(&sql.join(";")).await?;
         }
-        add_vocab(db, lesson_id, &unknown, &today).await?;
+        add_vocab(db, chat.row.id, lesson_id, &unknown, &today).await?;
     }
     if right > 0 {
         out.summary.push(format!("Words: {right} remembered"));
@@ -429,8 +431,20 @@ fn set_note(note: &str) -> String {
     }
 }
 
+/// Wrong: the next review asks it again. Right: only a later chat clears that, so a retyped
+/// answer is still asked next time.
+fn set_wrong_chat(result: Outcome, chat_id: i64) -> String {
+    match result {
+        Outcome::Wrong => format!("wrong_chat={chat_id}"),
+        Outcome::Correct => {
+            format!("wrong_chat=CASE WHEN wrong_chat={chat_id} THEN wrong_chat END")
+        }
+    }
+}
+
 async fn add_vocab(
     db: &Store,
+    chat_id: i64,
     lesson_id: Option<i64>,
     words: &[VocabResult],
     today: &str,
@@ -449,16 +463,18 @@ async fn add_vocab(
             Some(Outcome::Wrong) => ("weak", 1, today),
         };
         rows.push(format!(
-            "({},{},{},'{status}',{wrong},'{asked}',{})",
+            "({},{},{},'{status}',{wrong},'{asked}',{},{})",
             lit(v.word.trim()),
             lit(v.meaning.trim()),
             num(lesson_id),
-            lit(&v.note)
+            lit(&v.note),
+            num((wrong > 0).then_some(chat_id))
         ));
     }
     if !rows.is_empty() {
         db.write(&format!(
-            "INSERT INTO vocab (word, meaning, lesson_id, status, times_wrong, last_asked, note)
+            "INSERT INTO vocab
+                (word, meaning, lesson_id, status, times_wrong, last_asked, note, wrong_chat)
              VALUES {}",
             rows.join(",")
         ))
@@ -614,6 +630,92 @@ mod tests {
         let row = db.lesson_row(1).await.unwrap();
         assert_eq!(row.reviews[0].status, "done");
         assert_eq!(row.due.unwrap().n, 2);
+    }
+
+    async fn review_chat(db: &Db) -> i64 {
+        let c = db
+            .create_chat(ChatKind::Review, Some(1), None, "Review", "", "r", "Hi")
+            .await
+            .unwrap();
+        c.row.id
+    }
+
+    #[tokio::test]
+    async fn review_asks_again_only_what_went_wrong_last_time() {
+        let (db, chat) = lesson_chat().await;
+        // Question 1 not answered yet, "care" translated wrongly, "cat" fine.
+        apply(&db, chat, LESSON).await.unwrap();
+        let first = review_chat(&db).await;
+        let ctx = db.lesson_context(1, Some(first)).await.unwrap();
+        assert!(ctx.contains("Only what went wrong"));
+        assert!(ctx.contains("\n1 | Q? |") && ctx.contains("\ncare |"));
+        assert!(!ctx.contains("\ncat |"), "never wrong, so not asked");
+
+        // Wrong, then retyped correctly: still asked next time. "care" right at once: done.
+        for json in [
+            r#"{"questions":[{"no":1,"result":"wrong"}],"vocab":[{"word":"care","result":"correct"}]}"#,
+            r#"{"questions":[{"no":1,"result":"correct"}]}"#,
+        ] {
+            apply(&db, first, json).await.unwrap();
+        }
+        let second = review_chat(&db).await;
+        let ctx = db.lesson_context(1, Some(second)).await.unwrap();
+        assert!(ctx.contains("\n1 | Q? |"));
+        assert!(!ctx.contains("\ncare |") && !ctx.contains("\ncat |"));
+        assert_eq!(db.lesson_row(1).await.unwrap().weak, 1);
+
+        // Right at once: nothing is left, so the next review picks at random.
+        apply(
+            &db,
+            second,
+            r#"{"questions":[{"no":1,"result":"correct"}]}"#,
+        )
+        .await
+        .unwrap();
+        let third = review_chat(&db).await;
+        let ctx = db.lesson_context(1, Some(third)).await.unwrap();
+        assert!(ctx.contains("picked these questions and words at random"));
+        assert!(ctx.contains("\n1 | Q? |") && ctx.contains("\ncare |") && ctx.contains("\ncat |"));
+        assert_eq!(ctx, db.lesson_context(1, Some(third)).await.unwrap());
+        // Outside a review, everything.
+        assert!(
+            !db.lesson_context(1, None)
+                .await
+                .unwrap()
+                .contains("This review")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_old_database_asks_again_what_was_ever_wrong() {
+        let file = std::env::temp_dir().join(format!("english-{}.db", uuid::Uuid::new_v4()));
+        let db = Db::open_local(&file).await.unwrap();
+        let chat = db
+            .create_chat(
+                ChatKind::Lesson,
+                None,
+                None,
+                "New",
+                "Cat are nice.",
+                "s",
+                "Hi",
+            )
+            .await
+            .unwrap();
+        apply(&db, chat.row.id, LESSON).await.unwrap();
+        db.write(
+            "ALTER TABLE questions DROP COLUMN wrong_chat;
+             ALTER TABLE vocab DROP COLUMN wrong_chat",
+        )
+        .await
+        .unwrap();
+        drop(db);
+        let db = Db::open_local(&file).await.unwrap();
+        let r = db
+            .batch("SELECT word FROM vocab WHERE wrong_chat=0")
+            .await
+            .unwrap();
+        assert_eq!(r[0].len(), 1, "only `care` was wrong");
     }
 
     #[tokio::test]

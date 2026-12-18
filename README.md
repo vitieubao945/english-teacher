@@ -5,6 +5,9 @@ after 1, 3 and 7 days, and answers questions. Written in Rust. Replies come from
 Code (using the account that is logged in). The learning data is one SQLite file on this machine,
 or a Turso database when you study on more than one machine.
 
+A review asks again only what went wrong last time, also when it was then retyped correctly. When
+nothing went wrong, it asks a few questions and words of the lesson picked at random.
+
 The teacher, the UI and the code are in English. The teacher is written for a Vietnamese learner at
 level A2 who prepares for IELTS, and switches to Vietnamese only when the learner asks for it. For
 another language or level, edit `prompts/teacher.md`.
@@ -66,6 +69,7 @@ run `upload` there.
 | Teaching style, language, level, review steps | `prompts/teacher.md` (no rebuild; applies to new chats, and to old chats after a server restart) |
 | Model, thinking effort, port | `.env` (template: `.env.example`), then restart the server |
 | Review days | `REVIEW_DAYS` in `crates/server/src/db.rs` |
+| How many questions and words a review picks at random | `RANDOM_QUESTIONS`, `RANDOM_WORDS` in `crates/server/src/db.rs` |
 
 A higher `CLAUDE_EFFORT` means a longer wait before the first words appear.
 

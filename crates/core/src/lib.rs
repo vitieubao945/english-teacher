@@ -48,7 +48,7 @@ pub struct LessonRow {
     pub reviews: Vec<Review>,
     /// The earliest review round that is due and not done, if any.
     pub due: Option<Review>,
-    /// Questions to retype + weak words + open weak points of this lesson.
+    /// Questions and words the next review asks again + open weak points of this lesson.
     pub weak: i64,
 }
 
