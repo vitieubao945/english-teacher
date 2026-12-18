@@ -14,6 +14,11 @@ use crate::sql::{Database, Row, Session, Turso, lit, num};
 /// Days after the lesson for each review round.
 pub const REVIEW_DAYS: [u64; 3] = [1, 3, 7];
 
+/// What a review asks when nothing went wrong last time: this many questions and words of the
+/// lesson, picked at random.
+pub const RANDOM_QUESTIONS: usize = 3;
+pub const RANDOM_WORDS: usize = 6;
+
 /// Parents before children, so a copy never breaks a reference.
 const TABLES: [&str; 7] = [
     "lessons",
@@ -50,6 +55,9 @@ CREATE TABLE IF NOT EXISTS questions (
     times_wrong INTEGER NOT NULL DEFAULT 0,
     last_asked TEXT NOT NULL DEFAULT '',
     note TEXT NOT NULL DEFAULT '',
+    -- Chat where it was last wrong. Cleared only when a later chat gets it right at once, so the
+    -- next review asks it again even after it was retyped correctly (0 = unknown chat).
+    wrong_chat INTEGER,
     PRIMARY KEY (lesson_id, no)
 );
 CREATE TABLE IF NOT EXISTS vocab (
@@ -60,7 +68,9 @@ CREATE TABLE IF NOT EXISTS vocab (
     status TEXT NOT NULL DEFAULT 'new' CHECK (status IN ('new','weak','ok')),
     times_wrong INTEGER NOT NULL DEFAULT 0,
     last_asked TEXT NOT NULL DEFAULT '',
-    note TEXT NOT NULL DEFAULT ''
+    note TEXT NOT NULL DEFAULT '',
+    -- Chat where it was last wrong (see questions).
+    wrong_chat INTEGER
 );
 CREATE TABLE IF NOT EXISTS weak_items (
     id INTEGER PRIMARY KEY,
@@ -185,10 +195,22 @@ impl Db {
 
     async fn create_tables(&self) -> Result<()> {
         let ready = self
-            .batch("SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'")
+            .batch(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages';
+                 SELECT 1 FROM pragma_table_info('vocab') WHERE name='wrong_chat'",
+            )
             .await?;
         if ready[0].is_empty() {
             self.write(SCHEMA).await?;
+        } else if ready[1].is_empty() {
+            // Data from before `wrong_chat`: anything that was ever wrong is asked once more.
+            self.write(
+                "ALTER TABLE questions ADD COLUMN wrong_chat INTEGER;
+                 ALTER TABLE vocab ADD COLUMN wrong_chat INTEGER;
+                 UPDATE questions SET wrong_chat=0 WHERE times_wrong>0;
+                 UPDATE vocab SET wrong_chat=0 WHERE times_wrong>0",
+            )
+            .await?;
         }
         Ok(())
     }
@@ -528,17 +550,22 @@ impl Store {
 
     // ----- Data given to Claude -------------------------------------------
 
-    /// Everything about one lesson, so Claude never has to look anything up.
-    pub async fn lesson_context(&self, id: i64) -> Result<String> {
+    /// Everything about one lesson, so Claude never has to look anything up. For a review
+    /// (`review_chat`), only the questions and words that this review asks: see `review_plan`.
+    pub async fn lesson_context(&self, id: i64, review_chat: Option<i64>) -> Result<String> {
         use std::fmt::Write;
         let sql = format!(
-            "{}; {}; {}",
+            "{}; {}; {};
+             SELECT no FROM questions WHERE lesson_id={id} AND {RECHECK_QUESTION};
+             SELECT id FROM vocab WHERE lesson_id={id} AND {RECHECK_WORD}",
             lesson_sql(id),
-            vocab_sql("lesson_id IS NULL AND status='weak' ORDER BY last_asked, id LIMIT 5"),
+            vocab_sql(&format!(
+                "lesson_id IS NULL AND {RECHECK_WORD} ORDER BY last_asked, id LIMIT 5"
+            )),
             weak_sql("lesson_id IS NULL AND status='open' ORDER BY id")
         );
         let r = self.batch(&sql).await?;
-        let l = read_lesson(id, &r)?;
+        let mut l = read_lesson(id, &r)?;
         let extra = read(&r[6], vocab_row)?;
         let general = read(&r[7], weak_row)?;
         let mut s = String::new();
@@ -550,9 +577,40 @@ impl Store {
         )?;
         writeln!(s, "\n### Text\n{}", l.original)?;
         writeln!(s, "\n### Reference translation\n{}", l.translation)?;
+
+        let mut heading = "";
+        if let Some(chat) = review_chat {
+            let recheck_q: Vec<i64> = read(&r[8], |r| r.get(0))?;
+            let recheck_v: Vec<i64> = read(&r[9], |r| r.get(0))?;
+            let open_weak = l.weak_items.iter().any(|w| w.status == "open");
+            heading = " to ask in this review";
+            writeln!(s, "\n### This review")?;
+            if recheck_q.is_empty() && recheck_v.is_empty() && !open_weak {
+                writeln!(
+                    s,
+                    "Nothing went wrong last time, so the app picked these questions and words at random."
+                )?;
+                l.questions.sort_by_key(|q| shuffle_key(chat, q.no));
+                l.questions.truncate(RANDOM_QUESTIONS);
+                l.questions.sort_by_key(|q| q.no);
+                // Words never asked first, so every word comes up in time.
+                l.vocab
+                    .sort_by_key(|v| (!v.last_asked.is_empty(), shuffle_key(chat, v.id)));
+                l.vocab.truncate(RANDOM_WORDS);
+            } else {
+                writeln!(
+                    s,
+                    "Only what went wrong last time (also when it was then retyped correctly). \
+                     Everything else was right, so do not ask it."
+                )?;
+                l.questions.retain(|q| recheck_q.contains(&q.no));
+                l.vocab.retain(|v| recheck_v.contains(&v.id));
+            }
+        }
+
         writeln!(
             s,
-            "\n### Questions (no | question | model answer | status | times wrong | note)"
+            "\n### Questions{heading} (no | question | model answer | status | times wrong | note)"
         )?;
         for q in &l.questions {
             writeln!(
@@ -561,9 +619,12 @@ impl Store {
                 q.no, q.question, q.model_answer, q.status, q.times_wrong, q.note
             )?;
         }
+        if l.questions.is_empty() {
+            writeln!(s, "(none)")?;
+        }
         writeln!(
             s,
-            "\n### Vocabulary (word | meaning | status | times wrong | last asked | note)"
+            "\n### Vocabulary{heading} (word | meaning | status | times wrong | last asked | note)"
         )?;
         for v in &l.vocab {
             let asked = if v.last_asked.is_empty() {
@@ -576,6 +637,9 @@ impl Store {
                 "{} | {} | {} | {} | {} | {}",
                 v.word, v.meaning, v.status, v.times_wrong, asked, v.note
             )?;
+        }
+        if l.vocab.is_empty() {
+            writeln!(s, "(none)")?;
         }
         if !extra.is_empty() {
             writeln!(
@@ -623,6 +687,19 @@ impl Store {
 
 // ----- Statements and their rows -------------------------------------------
 
+/// A question or word the next review asks again: wrong, or right only after retyping it.
+const RECHECK_QUESTION: &str = "(status<>'ok' OR wrong_chat IS NOT NULL)";
+const RECHECK_WORD: &str = "(status='weak' OR wrong_chat IS NOT NULL)";
+
+/// A random order that stays the same for one chat, so a chat that Claude has to start again
+/// asks the same things.
+fn shuffle_key(chat: i64, item: i64) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    (chat, item).hash(&mut h);
+    h.finish()
+}
+
 const CHAT: &str = "id, kind, lesson_id, title, updated_at,
     review_n, source_text, session_id, started, pending_note";
 
@@ -634,8 +711,9 @@ fn lessons_sql(id: Option<i64>) -> String {
 fn lessons_where(id: &str) -> String {
     format!(
         "SELECT l.id, title, date_learned, notes,
-            (SELECT count(*) FROM questions WHERE lesson_id=l.id AND status='retype_needed')
-          + (SELECT count(*) FROM vocab WHERE lesson_id=l.id AND status='weak')
+            (SELECT count(*) FROM questions WHERE lesson_id=l.id
+                AND (status='retype_needed' OR wrong_chat IS NOT NULL))
+          + (SELECT count(*) FROM vocab WHERE lesson_id=l.id AND {RECHECK_WORD})
           + (SELECT count(*) FROM weak_items WHERE lesson_id=l.id AND status='open')
          FROM lessons l WHERE l.id {id} ORDER BY l.id DESC;
          SELECT lesson_id, n, due, status FROM reviews WHERE lesson_id {id} ORDER BY n"

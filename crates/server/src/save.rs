@@ -26,20 +26,13 @@ pub struct Ops {
 #[derive(Debug, Deserialize)]
 struct NewLesson {
     title: String,
-    #[serde(default)]
-    corrections: Vec<Correction>,
+    text: String,
     translation: String,
     #[serde(default)]
     notes: String,
     questions: Vec<NewQuestion>,
     #[serde(default)]
     vocab: Vec<VocabResult>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Correction {
-    wrong: String,
-    right: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -198,12 +191,10 @@ async fn run(db: &Store, chat: &Chat, mut ops: Ops) -> Result<Applied> {
         if l.questions.is_empty() {
             bail!("`lesson.questions` is empty");
         }
-        let mut original = chat.source_text.clone();
-        for c in l.corrections.iter().filter(|c| !c.wrong.is_empty()) {
-            original = original.replacen(&c.wrong, &c.right, 1);
-        }
+        let (text, translation) = (tidy(&l.text), tidy(&l.translation));
+        check_text(&chat.source_text, &text, &translation)?;
         let id = db
-            .insert_lesson(&l.title, &original, &l.translation, &l.notes)
+            .insert_lesson(&l.title, &text, &translation, &l.notes)
             .await?;
         let rows: Vec<String> = (1..)
             .zip(&l.questions)
@@ -221,7 +212,7 @@ async fn run(db: &Store, chat: &Chat, mut ops: Ops) -> Result<Applied> {
             chat.row.id
         ))
         .await?;
-        add_vocab(db, Some(id), &l.vocab, &today).await?;
+        add_vocab(db, chat.row.id, Some(id), &l.vocab, &today).await?;
         lesson_id = Some(id);
         out.summary.push(format!(
             "Saved lesson {id}: {} (questions: {}, words: {})",
@@ -252,7 +243,8 @@ async fn run(db: &Store, chat: &Chat, mut ops: Ops) -> Result<Applied> {
             };
             sql.push(format!(
                 "UPDATE questions SET status='{status}', times_wrong=times_wrong+{add},
-                    last_asked='{today}'{} WHERE lesson_id={id} AND no={no}",
+                    last_asked='{today}', {}{} WHERE lesson_id={id} AND no={no}",
+                set_wrong_chat(q.result, chat.row.id),
                 set_note(&q.note)
             ));
             if add == 0 { right += 1 } else { wrong += 1 }
@@ -296,7 +288,8 @@ async fn run(db: &Store, chat: &Chat, mut ops: Ops) -> Result<Applied> {
             if let Some(row) = found.first() {
                 sql.push(format!(
                     "UPDATE vocab SET status='{status}', times_wrong=times_wrong+{add},
-                        last_asked='{today}'{} WHERE id={}",
+                        last_asked='{today}', {}{} WHERE id={}",
+                    set_wrong_chat(outcome, chat.row.id),
                     set_note(&v.note),
                     row.get::<i64>(0)?
                 ));
@@ -309,7 +302,7 @@ async fn run(db: &Store, chat: &Chat, mut ops: Ops) -> Result<Applied> {
         if !sql.is_empty() {
             db.write(&sql.join(";")).await?;
         }
-        add_vocab(db, lesson_id, &unknown, &today).await?;
+        add_vocab(db, chat.row.id, lesson_id, &unknown, &today).await?;
     }
     if right > 0 {
         out.summary.push(format!("Words: {right} remembered"));
@@ -385,6 +378,51 @@ async fn run(db: &Store, chat: &Chat, mut ops: Ops) -> Result<Applied> {
     Ok(out)
 }
 
+/// Single spaces, no spaces around lines, and exactly one blank line between paragraphs.
+fn tidy(text: &str) -> String {
+    let mut out = String::new();
+    let mut gap = "";
+    for line in text.lines() {
+        let words: Vec<_> = line.split_whitespace().collect();
+        if words.is_empty() {
+            gap = if out.is_empty() { "" } else { "\n\n" };
+            continue;
+        }
+        out.push_str(gap);
+        out.push_str(&words.join(" "));
+        gap = "\n";
+    }
+    out
+}
+
+/// Claude rewrites the text to correct it, so check that nothing was dropped, added or merged.
+fn check_text(source: &str, text: &str, translation: &str) -> Result<()> {
+    let words = |s: &str| s.split_whitespace().count();
+    let (sent, got) = (words(source), words(text));
+    if sent.abs_diff(got) > 2 + sent / 10 {
+        bail!(
+            "`lesson.text` has {got} words but the learner's text has {sent}: \
+             send the whole text, corrected but not shortened or rewritten"
+        );
+    }
+    let paragraphs = |s: &str| tidy(s).split("\n\n").count();
+    let (sent, got) = (paragraphs(source), paragraphs(text));
+    if got < sent {
+        bail!(
+            "`lesson.text` has {got} paragraphs but the learner's text has {sent}: \
+             keep every paragraph, with \\n\\n between them"
+        );
+    }
+    let translated = paragraphs(translation);
+    if translated != got {
+        bail!(
+            "`lesson.translation` has {translated} paragraphs but `lesson.text` has {got}: \
+             use the same paragraphs, with \\n\\n between them"
+        );
+    }
+    Ok(())
+}
+
 /// Keeps the old note when there is no new one.
 fn set_note(note: &str) -> String {
     match note {
@@ -393,8 +431,20 @@ fn set_note(note: &str) -> String {
     }
 }
 
+/// Wrong: the next review asks it again. Right: only a later chat clears that, so a retyped
+/// answer is still asked next time.
+fn set_wrong_chat(result: Outcome, chat_id: i64) -> String {
+    match result {
+        Outcome::Wrong => format!("wrong_chat={chat_id}"),
+        Outcome::Correct => {
+            format!("wrong_chat=CASE WHEN wrong_chat={chat_id} THEN wrong_chat END")
+        }
+    }
+}
+
 async fn add_vocab(
     db: &Store,
+    chat_id: i64,
     lesson_id: Option<i64>,
     words: &[VocabResult],
     today: &str,
@@ -413,16 +463,18 @@ async fn add_vocab(
             Some(Outcome::Wrong) => ("weak", 1, today),
         };
         rows.push(format!(
-            "({},{},{},'{status}',{wrong},'{asked}',{})",
+            "({},{},{},'{status}',{wrong},'{asked}',{},{})",
             lit(v.word.trim()),
             lit(v.meaning.trim()),
             num(lesson_id),
-            lit(&v.note)
+            lit(&v.note),
+            num((wrong > 0).then_some(chat_id))
         ));
     }
     if !rows.is_empty() {
         db.write(&format!(
-            "INSERT INTO vocab (word, meaning, lesson_id, status, times_wrong, last_asked, note)
+            "INSERT INTO vocab
+                (word, meaning, lesson_id, status, times_wrong, last_asked, note, wrong_chat)
              VALUES {}",
             rows.join(",")
         ))
@@ -447,7 +499,7 @@ async fn update_weak(db: &Store, id: i64, set: &str) -> Result<()> {
 mod tests {
     use super::*;
 
-    const LESSON: &str = r#"{"lesson":{"title":"Cats","corrections":[{"wrong":"Cat are","right":"Cats are"}],
+    const LESSON: &str = r#"{"lesson":{"title":"Cats","text":"Cats are nice.",
         "translation":"Mèo.","questions":[{"question":"Q?","model_answer":"A."}],
         "vocab":[{"word":"cat","meaning":"mèo"},{"word":"care","meaning":"chăm","result":"wrong"}]}}"#;
 
@@ -484,6 +536,33 @@ mod tests {
         assert_eq!(visible("a < b"), ("a < b", false));
         assert_eq!(block("x <save>```json\n{}\n```</save>"), Some("{}"));
         assert_eq!(block("nothing here"), None);
+    }
+
+    #[test]
+    fn tidies_spaces_but_keeps_paragraphs() {
+        assert_eq!(
+            tidy("\n  My  cat \r\n\r\n \n\nIt is\u{a0}nice. \n- Yes.\n\n"),
+            "My cat\n\nIt is nice.\n- Yes."
+        );
+        assert_eq!(tidy(" \n"), "");
+    }
+
+    #[test]
+    fn rejects_a_text_that_lost_something() {
+        let source = "my cat are nice.\n\n\nit sleep all day.";
+        let good = "My cat is nice.\n\nIt sleeps all day.";
+        let vi = "Mèo của tôi dễ thương.\n\nNó ngủ cả ngày.";
+        check_text(source, good, vi).unwrap();
+        // A single line break in the source may become a new paragraph.
+        check_text(&source.replace("\n\n\n", "\n"), good, vi).unwrap();
+        for (text, translation) in [
+            ("My cat is nice. It sleeps all day.", "Mèo."),
+            ("My cat.\n\nSleeps.", vi),
+            (good, "Mèo của tôi dễ thương. Nó ngủ cả ngày."),
+        ] {
+            let e = check_text(source, text, translation).unwrap_err();
+            assert!(is_block_error(&e), "Claude is asked to send it again");
+        }
     }
 
     #[tokio::test]
@@ -553,6 +632,92 @@ mod tests {
         assert_eq!(row.due.unwrap().n, 2);
     }
 
+    async fn review_chat(db: &Db) -> i64 {
+        let c = db
+            .create_chat(ChatKind::Review, Some(1), None, "Review", "", "r", "Hi")
+            .await
+            .unwrap();
+        c.row.id
+    }
+
+    #[tokio::test]
+    async fn review_asks_again_only_what_went_wrong_last_time() {
+        let (db, chat) = lesson_chat().await;
+        // Question 1 not answered yet, "care" translated wrongly, "cat" fine.
+        apply(&db, chat, LESSON).await.unwrap();
+        let first = review_chat(&db).await;
+        let ctx = db.lesson_context(1, Some(first)).await.unwrap();
+        assert!(ctx.contains("Only what went wrong"));
+        assert!(ctx.contains("\n1 | Q? |") && ctx.contains("\ncare |"));
+        assert!(!ctx.contains("\ncat |"), "never wrong, so not asked");
+
+        // Wrong, then retyped correctly: still asked next time. "care" right at once: done.
+        for json in [
+            r#"{"questions":[{"no":1,"result":"wrong"}],"vocab":[{"word":"care","result":"correct"}]}"#,
+            r#"{"questions":[{"no":1,"result":"correct"}]}"#,
+        ] {
+            apply(&db, first, json).await.unwrap();
+        }
+        let second = review_chat(&db).await;
+        let ctx = db.lesson_context(1, Some(second)).await.unwrap();
+        assert!(ctx.contains("\n1 | Q? |"));
+        assert!(!ctx.contains("\ncare |") && !ctx.contains("\ncat |"));
+        assert_eq!(db.lesson_row(1).await.unwrap().weak, 1);
+
+        // Right at once: nothing is left, so the next review picks at random.
+        apply(
+            &db,
+            second,
+            r#"{"questions":[{"no":1,"result":"correct"}]}"#,
+        )
+        .await
+        .unwrap();
+        let third = review_chat(&db).await;
+        let ctx = db.lesson_context(1, Some(third)).await.unwrap();
+        assert!(ctx.contains("picked these questions and words at random"));
+        assert!(ctx.contains("\n1 | Q? |") && ctx.contains("\ncare |") && ctx.contains("\ncat |"));
+        assert_eq!(ctx, db.lesson_context(1, Some(third)).await.unwrap());
+        // Outside a review, everything.
+        assert!(
+            !db.lesson_context(1, None)
+                .await
+                .unwrap()
+                .contains("This review")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_old_database_asks_again_what_was_ever_wrong() {
+        let file = std::env::temp_dir().join(format!("english-{}.db", uuid::Uuid::new_v4()));
+        let db = Db::open_local(&file).await.unwrap();
+        let chat = db
+            .create_chat(
+                ChatKind::Lesson,
+                None,
+                None,
+                "New",
+                "Cat are nice.",
+                "s",
+                "Hi",
+            )
+            .await
+            .unwrap();
+        apply(&db, chat.row.id, LESSON).await.unwrap();
+        db.write(
+            "ALTER TABLE questions DROP COLUMN wrong_chat;
+             ALTER TABLE vocab DROP COLUMN wrong_chat",
+        )
+        .await
+        .unwrap();
+        drop(db);
+        let db = Db::open_local(&file).await.unwrap();
+        let r = db
+            .batch("SELECT word FROM vocab WHERE wrong_chat=0")
+            .await
+            .unwrap();
+        assert_eq!(r[0].len(), 1, "only `care` was wrong");
+    }
+
     #[tokio::test]
     async fn copies_everything_into_an_empty_database_only() {
         let (db, chat) = lesson_chat().await;
@@ -604,7 +769,7 @@ mod tests {
                 None,
                 None,
                 "It's; new",
-                "Cat are",
+                "Cat are nice.",
                 "s",
                 "Hi",
             )
@@ -622,7 +787,7 @@ mod tests {
             .await
             .unwrap();
         let lesson = tx.lesson(chat.row.lesson_id.unwrap()).await.unwrap();
-        assert_eq!(lesson.original, "Cats are");
+        assert_eq!(lesson.original, "Cats are nice.");
         assert_eq!(lesson.questions[0].note, "it's");
         assert_eq!((lesson.vocab.len(), lesson.weak_items.len()), (2, 1));
         // A failed statement must not block the database: the rollback still works.

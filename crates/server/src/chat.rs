@@ -366,7 +366,10 @@ impl App {
         };
         let mut p = format!("# Mode: {mode}\n\n# Learning data\n\n");
         p.push_str(&match chat.row.lesson_id {
-            Some(id) => self.db.lesson_context(id).await?,
+            Some(id) => {
+                let review = (chat.row.kind == ChatKind::Review).then_some(chat.row.id);
+                self.db.lesson_context(id, review).await?
+            }
             None => self.db.learner_context().await?,
         });
         let mut history = self.db.messages(chat.row.id).await?;
