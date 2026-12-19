@@ -28,16 +28,29 @@ fn Composer(
     placeholder: &'static str,
 ) -> impl IntoView {
     let input = NodeRef::<html::Textarea>::new();
+    let form = NodeRef::<html::Form>::new();
     // Grows with its content up to about half the screen (max-h in the class).
     Effect::new(move |_| {
         text.track();
         // Wait for the next frame: only then does the textarea hold the new text.
         request_animation_frame(move || {
-            if let Some(el) = input.try_get_untracked().flatten() {
-                let style = web_sys::HtmlElement::style(&el);
-                let _ = style.set_property("height", "auto");
-                let _ = style.set_property("height", &format!("{}px", el.scroll_height()));
-            }
+            let (Some(el), Some(form)) = (
+                input.try_get_untracked().flatten(),
+                form.try_get_untracked().flatten(),
+            ) else {
+                return;
+            };
+            // Measuring needs height:auto, which shrinks the box for a moment. Hold the
+            // form at its height meanwhile, or the messages above grow, the browser
+            // clamps their scroll position and the reader loses their place.
+            let form_style = web_sys::HtmlElement::style(&form);
+            let _ = form_style.set_property("min-height", &format!("{}px", form.offset_height()));
+            let inner = el.scroll_top();
+            let style = web_sys::HtmlElement::style(&el);
+            let _ = style.set_property("height", "auto");
+            let _ = style.set_property("height", &format!("{}px", el.scroll_height()));
+            el.set_scroll_top(inner);
+            let _ = form_style.remove_property("min-height");
         });
     });
     Effect::new(move |_| {
@@ -53,6 +66,7 @@ fn Composer(
     };
     view! {
         <form
+            node_ref=form
             class="mx-auto w-full max-w-3xl px-4 pb-4"
             on:submit=move |e| {
                 e.prevent_default();
