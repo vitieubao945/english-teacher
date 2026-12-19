@@ -1,7 +1,10 @@
 //! Page frame: sidebar, navigation, shared state and the "Today" page.
 
 use english_core::*;
-use icons::{BookOpen, CalendarCheck, Cloud, HardDrive, Languages, MessageCircle, Plus, Trash2};
+use icons::{
+    BookOpen, CalendarCheck, Cloud, HardDrive, Languages, MessageCircle, PanelLeftClose,
+    PanelLeftOpen, Plus, Trash2,
+};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
@@ -15,7 +18,7 @@ use crate::components::ui::table::{
 };
 use crate::lessons::LessonPage;
 use crate::modal::{Confirm, ConfirmModal};
-use crate::util::{Route, short_date};
+use crate::util::{Route, short_date, stored_flag};
 use crate::vocab::VocabPage;
 
 #[derive(Clone, Copy)]
@@ -159,14 +162,75 @@ fn Sidebar() -> impl IntoView {
     let ctx = use_ctx();
     let current = move |r: Route| (ctx.route.get() == r).then_some("page");
     let due = move || ctx.overview.with(|o| o.as_ref().map_or(0, |o| o.due.len()));
+    // Collapsed on wide screens: only the icons stay. Small screens always show the top bar.
+    let open = stored_flag("sidebar-open", true);
+    let toggle = move || open.update(|o| *o = !*o);
+    let _shortcut = window_event_listener(leptos::ev::keydown, move |e| {
+        if (e.ctrl_key() || e.meta_key()) && e.key().eq_ignore_ascii_case("b") {
+            e.prevent_default();
+            toggle();
+        }
+    });
+    // Labels and badges hide when collapsed.
+    let label = move || if open.get() { "" } else { "md:hidden" };
+    let tip = move |text: &'static str| (!open.get()).then_some(text);
     view! {
-        <aside class="flex shrink-0 flex-col border-b bg-muted/40 md:w-64 md:border-r md:border-b-0">
-            <nav class="flex gap-1 overflow-x-auto p-2 md:flex-col md:p-3">
-                <a class=NAV href=Route::Today.href() aria-current=move || current(Route::Today)>
-                    <CalendarCheck />
-                    "Today"
+        <aside class=move || {
+            format!(
+                "flex shrink-0 flex-col border-b bg-muted/40 md:border-r md:border-b-0 md:transition-[width] {}",
+                if open.get() { "md:w-64" } else { "md:w-14" },
+            )
+        }>
+            <div class=move || {
+                format!(
+                    "hidden items-center px-3 pt-3 md:flex {}",
+                    if open.get() { "justify-between" } else { "justify-center px-2" },
+                )
+            }>
+                <Show when=move || open.get()>
+                    <a class="truncate px-3 font-semibold" href=Route::Today.href()>
+                        "English Teacher"
+                    </a>
+                </Show>
+                <button
+                    type="button"
+                    class="rounded-md p-2 text-muted-foreground hover:bg-accent hover:text-foreground [&_svg]:size-4"
+                    aria-label=move || if open.get() { "Hide sidebar" } else { "Show sidebar" }
+                    title=move || {
+                        if open.get() { "Hide sidebar (Ctrl+B)" } else { "Show sidebar (Ctrl+B)" }
+                    }
+                    on:click=move |_| toggle()
+                >
+                    {move || {
+                        if open.get() {
+                            view! { <PanelLeftClose /> }.into_any()
+                        } else {
+                            view! { <PanelLeftOpen /> }.into_any()
+                        }
+                    }}
+                </button>
+            </div>
+            <nav class=move || {
+                format!(
+                    "flex gap-1 overflow-x-auto p-2 md:flex-col {}",
+                    if open.get() { "md:p-3 md:pt-1" } else { "md:px-2 md:pt-1" },
+                )
+            }>
+                <a
+                    class=NAV
+                    href=Route::Today.href()
+                    aria-current=move || current(Route::Today)
+                    title=move || tip("Today")
+                >
+                    <span class="relative flex">
+                        <CalendarCheck />
+                        <Show when=move || { !open.get() && due() > 0 }>
+                            <span class="absolute -top-1 -right-1 hidden size-2 rounded-full bg-warning md:block" />
+                        </Show>
+                    </span>
+                    <span class=label>"Today"</span>
                     <Show when=move || { due() > 0 }>
-                        <Badge variant=BadgeVariant::Warning class="md:ml-auto">
+                        <Badge variant=BadgeVariant::Warning class=Signal::derive(move || format!("md:ml-auto {}", label()))>
                             {due}
                         </Badge>
                     </Show>
@@ -175,50 +239,59 @@ fn Sidebar() -> impl IntoView {
                     class=NAV
                     href=Route::NewLesson.href()
                     aria-current=move || current(Route::NewLesson)
+                    title=move || tip("New lesson")
                 >
                     <Plus />
-                    "New lesson"
+                    <span class=label>"New lesson"</span>
                 </a>
                 <a
                     class=NAV
                     href=Route::Ask(None).href()
                     aria-current=move || current(Route::Ask(None))
+                    title=move || tip("Ask")
                 >
                     <MessageCircle />
-                    "Ask"
+                    <span class=label>"Ask"</span>
                 </a>
-                <a class=NAV href=Route::Vocab.href() aria-current=move || current(Route::Vocab)>
+                <a
+                    class=NAV
+                    href=Route::Vocab.href()
+                    aria-current=move || current(Route::Vocab)
+                    title=move || tip("Vocabulary")
+                >
                     <Languages />
-                    "Vocabulary"
+                    <span class=label>"Vocabulary"</span>
                 </a>
             </nav>
-            <div class="hidden min-h-0 flex-1 flex-col md:flex">
-                <h2 class="px-6 pt-3 pb-2 text-xs font-medium text-muted-foreground">
-                    "Recent chats"
-                </h2>
-                <ul class="flex-1 overflow-y-auto px-3 pb-3">
-                    <For
-                        each=move || ctx.overview.get().map(|o| o.chats).unwrap_or_default()
-                        key=|c| (c.id, c.title.clone())
-                        let:chat
-                    >
-                        <ChatLink chat />
-                    </For>
-                </ul>
-                <p class="flex items-center gap-2 border-t px-6 py-3 text-xs text-muted-foreground [&_svg]:size-3.5">
-                    {move || {
-                        ctx.overview
-                            .with(|o| o.as_ref().map(|o| o.cloud))
-                            .map(|cloud| {
-                                if cloud {
-                                    view! { <Cloud /> "Data shared through Turso" }.into_any()
-                                } else {
-                                    view! { <HardDrive /> "Data on this machine" }.into_any()
-                                }
-                            })
-                    }}
-                </p>
-            </div>
+            <Show when=move || open.get()>
+                <div class="hidden min-h-0 flex-1 flex-col md:flex">
+                    <h2 class="px-6 pt-3 pb-2 text-xs font-medium text-muted-foreground">
+                        "Recent chats"
+                    </h2>
+                    <ul class="flex-1 overflow-y-auto px-3 pb-3">
+                        <For
+                            each=move || ctx.overview.get().map(|o| o.chats).unwrap_or_default()
+                            key=|c| (c.id, c.title.clone())
+                            let:chat
+                        >
+                            <ChatLink chat />
+                        </For>
+                    </ul>
+                    <p class="flex items-center gap-2 border-t px-6 py-3 text-xs text-muted-foreground [&_svg]:size-3.5">
+                        {move || {
+                            ctx.overview
+                                .with(|o| o.as_ref().map(|o| o.cloud))
+                                .map(|cloud| {
+                                    if cloud {
+                                        view! { <Cloud /> "Data shared through Turso" }.into_any()
+                                    } else {
+                                        view! { <HardDrive /> "Data on this machine" }.into_any()
+                                    }
+                                })
+                        }}
+                    </p>
+                </div>
+            </Show>
         </aside>
     }
 }

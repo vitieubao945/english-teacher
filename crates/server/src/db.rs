@@ -234,13 +234,29 @@ impl Db {
         let file = dir.join(format!("english-{}.db", today()));
         if !file.exists() {
             let part = dir.join(format!("unfinished-{}.tmp", std::process::id()));
-            let _ = std::fs::remove_file(&part);
-            let copy = Self::open_local(&part).await?;
-            self.copy_to(&copy).await?;
-            // Leaves one complete file, with nothing in a separate -wal file.
-            copy.batch("PRAGMA journal_mode=DELETE").await?;
-            drop(copy);
-            std::fs::rename(&part, &file)?;
+            let remove_part = || {
+                for suffix in ["", "-wal", "-shm"] {
+                    let mut name = part.clone().into_os_string();
+                    name.push(suffix);
+                    let _ = std::fs::remove_file(name);
+                }
+            };
+            remove_part();
+            let result = async {
+                let copy = Self::open_local(&part).await?;
+                self.copy_to(&copy).await?;
+                // Leaves one complete file, with nothing in a separate -wal file.
+                copy.batch("PRAGMA journal_mode=DELETE").await?;
+                drop(copy);
+                std::fs::rename(&part, &file)?;
+                anyhow::Ok(())
+            }
+            .await;
+            if result.is_err() {
+                // A failed copy leaves no half-made file behind.
+                remove_part();
+            }
+            result?;
         }
         let mut files: Vec<_> = std::fs::read_dir(dir)?
             .filter_map(|e| Some(e.ok()?.path()))
