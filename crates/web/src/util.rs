@@ -99,3 +99,16 @@ pub fn clear_draft(name: &str) {
         let _ = s.remove_item(&format!("draft-{name}"));
     }
 }
+
+/// A yes/no setting kept in the browser between visits.
+pub fn stored_flag(key: &'static str, default: bool) -> RwSignal<bool> {
+    let saved = storage().and_then(|s| s.get_item(key).ok().flatten());
+    let signal = RwSignal::new(saved.map_or(default, |v| v == "1"));
+    Effect::new(move |_| {
+        let on = signal.get();
+        if let Some(s) = storage() {
+            let _ = s.set_item(key, if on { "1" } else { "0" });
+        }
+    });
+    signal
+}
